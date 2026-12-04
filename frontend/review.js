@@ -1,0 +1,219 @@
+"use strict";
+
+const byId = id => document.getElementById(id);
+const reference = byId("reference");
+const answer = byId("answer");
+const form = byId("form");
+const mode = byId("mode");
+const cards = byId("cards");
+const statusLine = byId("status");
+const metrics = byId("metrics");
+const uploadButton = byId("upload");
+const documentInput = byId("document");
+const uploadStatus = byId("upload-status");
+const formatHint = uploadStatus.textContent;
+let documentSources = [];
+const definitions = new Map([
+  ["Supported", ["supported", "✓"]],
+  ["Contradicted", ["contradicted", "×"]],
+  ["Insufficient evidence", ["insufficient", "?"]]
+]);
+
+function element(tag, className, content) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (content !== undefined) node.textContent = content;
+  return node;
+}
+
+function message(id, value = "") {
+  const node = byId(id);
+  node.textContent = value;
+  node.hidden = !value;
+}
+
+function updateInputs() {
+  for (const [input, counter, limit] of [[reference, "ref-count", 12000], [answer, "answer-count", 4000]]) {
+    const length = Array.from(input.value).length;
+    byId(counter).textContent = length.toLocaleString() + " / " + limit.toLocaleString();
+    input.setCustomValidity(!input.value.trim() ? "Enter some text." :
+      length > limit ? "Shorten the text to " + limit.toLocaleString() + " characters." : "");
+  }
+}
+
+function resetResults() {
+  updateInputs();
+  cards.replaceChildren();
+  byId("engine").textContent = "";
+  metrics.hidden = true;
+  statusLine.textContent = "Add a reference and an answer to start a review.";
+  const empty = element("div", "empty");
+  const emptyIcon = element("span", "empty-icon", "≡");
+  emptyIcon.setAttribute("aria-hidden", "true");
+  empty.append(emptyIcon, element("h3", "", "No claims reviewed"), element("p", "", "Try the example to see the verdicts and how to locate their evidence."));
+  cards.append(empty);
+  message("notice");
+  message("error");
+}
+
+function busy(active, label = "Checking…") {
+  form.setAttribute("aria-busy", String(active));
+  reference.readOnly = answer.readOnly = active;
+  mode.disabled = byId("example").disabled = byId("check").disabled = uploadButton.disabled = active;
+  byId("check").textContent = active ? label : "Check claims";
+}
+
+async function request(path, options) {
+  let response;
+  try {
+    response = await fetch((window.GROUNDCHECK_API_ORIGIN || "") + path, options);
+  } catch {
+    throw new Error("The checker could not be reached. Try again when the API is available.");
+  }
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(payload?.detail?.message || "The request failed (" + response.status + "). Try again.");
+  if (!payload) throw new Error("The checker returned an unreadable response. Try again.");
+  return payload;
+}
+
+function evidenceBlock(span, label) {
+  const box = element("div", "evidence");
+  const head = element("div", "card-footer");
+  const locate = element("button", "locate", "Locate in policy");
+  locate.type = "button";
+  locate.addEventListener("click", () => {
+    const points = Array.from(reference.value);
+    const start = points.slice(0, span.start).join("").length;
+    const end = start + points.slice(span.start, span.end).join("").length;
+    reference.focus();
+    reference.setSelectionRange(start, end);
+    reference.scrollIntoView({ block: "center" });
+  });
+  const source = documentSources.find(part => part.start <= span.start && part.end >= span.end);
+  head.append(element("span", "", source ? label + " · " + source.label : label), locate);
+  box.append(head, element("blockquote", "", span.text));
+  return box;
+}
+
+function render(result) {
+  cards.replaceChildren();
+  const modes = { semantic: "Semantic review", baseline: "Exact match", table: "Register analysis" };
+  byId("engine").textContent = modes[result.mode];
+  message("notice", result.notice || "");
+  const count = result.claims.length;
+  statusLine.textContent = count + (count === 1 ? " claim reviewed" : " claims reviewed");
+  metrics.replaceChildren();
+  metrics.hidden = false;
+  for (const [verdict, [style, icon]] of definitions) {
+    const metric = element("div", "metric " + style);
+    const symbol = element("span", "metric-icon", icon);
+    symbol.setAttribute("aria-hidden", "true");
+    metric.append(symbol, element("strong", "", result.summary[verdict] ?? 0), element("span", "metric-label", verdict));
+    metrics.append(metric);
+  }
+  result.claims.forEach((item, index) => {
+    const [style, icon] = definitions.get(item.verdict);
+    const card = element("article", "card " + style);
+    const top = element("div", "claim-top");
+    const badge = element("span", "badge", icon + "  " + item.verdict);
+    top.append(badge, element("span", "claim-index", "Claim " + (index + 1)));
+    card.append(top, element("h3", "", item.claim.text), element("p", "reason", item.explanation));
+    const evidence = item.evidence.length > 1 ? element("details", "evidence-list") : card;
+    if (evidence !== card) {
+      evidence.append(element("summary", "", "Inspect " + item.evidence.length + " source excerpts"));
+      card.append(evidence);
+    }
+    for (const { passage, assessment } of item.evidence) {
+      for (const context of passage.context) evidence.append(evidenceBlock(context, "Policy context"));
+      evidence.append(evidenceBlock(passage, assessment === "register evidence" ? "Register excerpt" : "Policy excerpt"));
+    }
+    cards.append(card);
+  });
+}
+
+async function check(useExample = false) {
+  busy(true);
+  message("error");
+  message("notice");
+  cards.replaceChildren();
+  metrics.hidden = true;
+  byId("engine").textContent = "";
+  statusLine.textContent = useExample ? "Loading example…" : "Checking claims…";
+  try {
+    if (useExample) {
+      const data = await request("/api/example");
+      reference.value = data.reference;
+      answer.value = data.answer;
+      documentSources = [];
+      uploadStatus.textContent = formatHint;
+      updateInputs();
+    }
+    statusLine.textContent = "Checking claims. The first semantic check can take a moment.";
+    const result = await request("/api/check", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reference: reference.value, answer: answer.value, mode: mode.value })
+    });
+    render(result);
+  } catch (error) {
+    statusLine.textContent = "Review unavailable.";
+    message("error", error.message);
+  } finally {
+    busy(false);
+  }
+}
+
+async function importReference(file) {
+  if (!file) return;
+  if (file.size > 12 * 1024 * 1024) {
+    message("error", "The file exceeds the 12 MiB upload limit.");
+    return;
+  }
+  const extension = file.name.match(/\.[^.]+$/)?.[0].toLowerCase() || "";
+  busy(true, "Importing…");
+  message("error");
+  const previousLabel = uploadStatus.textContent;
+  uploadStatus.textContent = "Extracting text from " + file.name + "…";
+  try {
+    const result = await request("/api/documents/extract?extension=" + encodeURIComponent(extension), {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: file
+    });
+    reference.value = result.text;
+    documentSources = result.sources;
+    resetResults();
+    const warning = result.warnings.join(" ");
+    uploadStatus.textContent = "Imported " + file.name + (warning ? " · " + warning : "");
+    statusLine.textContent = Array.from(result.text).length > 12000
+      ? "Choose an excerpt of up to 12,000 characters to check."
+      : "Review the extracted policy, then check your answer.";
+  } catch (error) {
+    uploadStatus.textContent = previousLabel;
+    message("error", error.message);
+  } finally {
+    busy(false);
+  }
+}
+
+form.addEventListener("submit", event => {
+  event.preventDefault();
+  if (!byId("check").disabled && form.reportValidity()) check();
+});
+reference.addEventListener("input", () => {
+  documentSources = [];
+  uploadStatus.textContent = formatHint;
+  resetResults();
+});
+answer.addEventListener("input", resetResults);
+mode.addEventListener("change", resetResults);
+byId("example").addEventListener("click", () => check(true));
+uploadButton.addEventListener("click", () => documentInput.click());
+documentInput.addEventListener("change", () => {
+  const file = documentInput.files[0];
+  documentInput.value = "";
+  importReference(file);
+});
+byId("method").addEventListener("click", () => byId("info").showModal());
+byId("close").addEventListener("click", () => byId("info").close());
+resetResults();

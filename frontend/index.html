@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#143e39">
+<title>Groundcheck · Policy grounding checker</title>
+<link rel="stylesheet" href="style.css">
+<script src="runtime-config.js" defer></script>
+<script src="review.js" defer></script>
+</head>
+<body>
+<header><div class="nav wrap"><a class="brand" href="./"><i class="brandmark" aria-hidden="true"></i>Groundcheck</a><span class="nav-sep"></span><span class="active-tab">Workspace</span><button class="method" id="method">How it works <span aria-hidden="true">ⓘ</span></button></div></header>
+<main class="wrap">
+<div class="hero"><div><h1>Policy grounding checker</h1><p>Upload a source document and see which claims in an AI answer it supports, contradicts, or leaves unresolved.</p></div><div class="diagram" aria-hidden="true"><i class="sheet"><b></b><b></b><b></b></i><i class="branch"></i><div class="nodes"><b>✓</b><b>×</b><b>?</b></div></div></div>
+<div class="workspace">
+<form id="form" class="panel">
+<div class="panel-title"><h2>Source texts</h2><button type="button" class="secondary" id="example"><span aria-hidden="true">↻</span> Load example</button></div>
+<div class="editors">
+<div class="field">
+<div class="field-head"><label for="reference">Reference policy</label><button type="button" class="secondary" id="upload">Upload document</button></div>
+<input type="file" id="document" accept=".pdf,.docx,.pptx,.xlsx,.txt,.md,.csv,.tsv,.html,.htm,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff" aria-label="Choose a reference document" hidden>
+<p class="upload-status" id="upload-status" role="status">PDF, Word, PowerPoint, Excel, text, HTML or image · up to 12 MiB</p>
+<textarea id="reference" required spellcheck="false" placeholder="Upload a document or paste the policy text."></textarea><small id="ref-count"></small>
+</div>
+<div class="field"><label for="answer">AI answer</label><textarea id="answer" required spellcheck="false" placeholder="Paste the answer you want to check."></textarea><small id="answer-count"></small></div>
+</div>
+<div class="actions"><div><label for="mode">Check mode</label><select id="mode"><option value="auto">Automatic</option><option value="semantic">Semantic</option><option value="baseline">Exact match</option></select></div><button class="primary" id="check">Check claims</button></div>
+<p class="error" role="alert" id="error" hidden></p>
+</form>
+<section class="results" aria-labelledby="review-title"><div class="result-title"><h2 id="review-title">Claim review</h2><span id="engine"></span></div>
+<div id="status" role="status"></div><div id="metrics" class="metrics" hidden></div><p class="notice" id="notice" hidden></p><div id="cards"></div>
+</section>
+</div></main>
+<dialog id="info"><div class="dialog-head"><h2>How it works</h2><button id="close" aria-label="Close explanation">×</button></div>
+<p>Groundcheck evaluates an answer you supply against an uploaded document or pasted policy. The local workspace extracts readable text and uses it to find evidence.</p>
+<h3>Find relevant passages</h3><p>BM25 ranks passages by matching words. The pretrained MiniLM encoder ranks them by similarity in meaning. The engine combines both rankings.</p>
+<h3>Check each claim</h3><p>A pretrained DeBERTa classifier compares each retrieved passage with the claim. The engine checks deadlines, units and conditions before assigning a verdict. Conflicting or weak evidence can leave a claim unresolved.</p>
+<h3>Calculate from issue registers</h3><p>For supported register layouts, the checker counts unique issues and compares response and closure timestamps. It shows the calculation and source rows used.</p>
+<h3>Inspect the evidence</h3><p>Use “Locate in policy” to select the exact source text. Exact match mode uses the deterministic checker. Automatic mode uses it if the semantic models are unavailable.</p>
+</dialog>
+</body></html>
