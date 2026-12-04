@@ -1,0 +1,1 @@
+window.GROUNDCHECK_API_ORIGIN = "";
