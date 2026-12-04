@@ -222,10 +222,13 @@ def _worksheets(data):
 
     workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True, keep_links=False)
     try:
+        if len(workbook.worksheets) > MAX_PAGES:
+            raise DocumentError(f"Upload at most {MAX_PAGES} worksheets at a time.")
         for sheet in workbook.worksheets:
-            if (sheet.max_column or 0) > 128:
-                raise DocumentError("A sheet exceeds 128 columns. Upload only the relevant columns.")
+            if (sheet.max_column or 0) > 128 or (sheet.max_row or 0) > 4000:
+                raise DocumentError("A sheet exceeds 128 columns or 4,000 rows. Upload only the relevant cells.")
             lines = []
+            extracted = 0
             for row_number, row in enumerate(sheet.iter_rows(values_only=True), 1):
                 if row_number > 4000:
                     raise DocumentError("A sheet exceeds 4,000 rows. Upload only the relevant rows.")
@@ -234,6 +237,9 @@ def _worksheets(data):
                 values = ["" if cell is None else " ".join(str(cell).split()) for cell in row]
                 if any(values):
                     line = " | ".join(values).rstrip()
+                    extracted += (2 if lines else 0) + len(line)
+                    if extracted > MAX_EXTRACTED_CHARS:
+                        raise DocumentError("A sheet exceeds the 80,000-character import limit. Upload a smaller section.")
                     lines.append(line)
             yield f"Sheet {sheet.title}", "\n\n".join(lines)
     finally:

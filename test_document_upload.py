@@ -5,15 +5,18 @@ from zipfile import ZipFile
 
 from fastapi.testclient import TestClient
 
-from document_reader import extract_document
+from document_reader import MAX_UPLOAD_BYTES, extract_document
 from review_app import app
+
+
+UPLOAD_HEADERS = {"Content-Type": "application/octet-stream"}
 
 
 class DocumentUploadTests(unittest.TestCase):
     def test_imported_text_becomes_checkable_reference(self):
         policy = "A receipt is required for café returns."
         with TestClient(app) as client:
-            parsed = client.post("/api/documents/extract?extension=.txt", content=policy.encode())
+            parsed = client.post("/api/documents/extract?extension=.txt", content=policy.encode(), headers=UPLOAD_HEADERS)
             self.assertEqual(parsed.status_code, 200, parsed.text)
             payload = parsed.json()
             self.assertEqual(payload["text"], policy)
@@ -34,13 +37,42 @@ class DocumentUploadTests(unittest.TestCase):
                 with self.subTest(extension=extension):
                     if extension == ".pdf" and not find_spec("pypdfium2"):
                         continue
-                    response = client.post(f"/api/documents/extract?extension={extension}", content=content)
+                    response = client.post(f"/api/documents/extract?extension={extension}", content=content, headers=UPLOAD_HEADERS)
                     self.assertEqual(response.status_code, status, response.text)
                     self.assertIn("message", response.json()["detail"])
 
     def test_html_import_uses_visible_text(self):
         data = b"<head><title>Header</title></head><p>Returns accepted within <b>30 days</b>.</p><script>ignore</script>"
         self.assertEqual(extract_document(".html", data).text, "Returns accepted within 30 days.")
+
+    def test_upload_gate_blocks_wrong_content_type_and_oversized_upload(self):
+        with TestClient(app) as client:
+            path = "/api/documents/extract?extension=.txt"
+            wrong_type = client.post(path, content=b"Policy text.", headers={"Content-Type": "text/plain"})
+            oversized = client.post(path, content=b"", headers={**UPLOAD_HEADERS, "Content-Length": str(MAX_UPLOAD_BYTES + 1)})
+            accepted = client.post(path, content=b"Policy text.", headers=UPLOAD_HEADERS)
+        self.assertEqual(wrong_type.json()["detail"]["code"], "invalid_content_type")
+        self.assertEqual(wrong_type.status_code, 415)
+        self.assertEqual(oversized.status_code, 413)
+        self.assertEqual(accepted.status_code, 200)
+        for response in (wrong_type, oversized, accepted):
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
+            self.assertEqual(response.headers["X-Frame-Options"], "DENY")
+
+    @unittest.skipUnless(find_spec("openpyxl"), "spreadsheet parser dependencies required")
+    def test_workbook_with_excessive_row_extent_is_rejected(self):
+        from openpyxl import Workbook
+
+        workbook = Workbook()
+        workbook.active["A4001"] = "Out of range"
+        buffer = io.BytesIO()
+        workbook.save(buffer)
+        workbook.close()
+        with TestClient(app) as client:
+            response = client.post("/api/documents/extract?extension=.xlsx", content=buffer.getvalue(), headers=UPLOAD_HEADERS)
+        self.assertEqual(response.status_code, 422, response.text)
+        self.assertIn("4,000 rows", response.json()["detail"]["message"])
 
     @unittest.skipUnless(find_spec("defusedxml"), "document parser dependencies required")
     def test_word_import_keeps_text_and_tables_in_document_order(self):

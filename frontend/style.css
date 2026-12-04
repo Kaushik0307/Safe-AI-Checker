@@ -64,6 +64,9 @@ textarea:focus { border-color: #6250c4; }
 .empty h3 { margin: 10px 0 0; color: var(--ink); }
 .empty p { margin: 6px auto 0; max-width: 38ch; line-height: 1.5; }
 .empty-icon { justify-self: center; display: grid; place-items: center; width: 38px; height: 38px; border-radius: 10px; background: #eee9ff; color: #4936b1; font-size: 1.5rem; }
+.action-buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; }
+.source-review { margin: 0 19px 12px; }
+.privacy-note { margin: 0 23px 16px; color: var(--muted); font-size: .82rem; line-height: 1.45; }
 @media (max-width: 800px) {
   .workspace { grid-template-columns: 1fr; }
   .hero { margin-block: 20px; min-height: 176px; }

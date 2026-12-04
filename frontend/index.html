@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#143e39">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'">
 <title>Groundcheck · Policy grounding checker</title>
 <link rel="stylesheet" href="style.css">
 <script src="runtime-config.js" defer></script>
@@ -14,7 +15,7 @@
 <main class="wrap">
 <div class="hero"><div><h1>Policy grounding checker</h1><p>Upload a source document and see which claims in an AI answer it supports, contradicts, or leaves unresolved.</p></div><div class="diagram" aria-hidden="true"><i class="sheet"><b></b><b></b><b></b></i><i class="branch"></i><div class="nodes"><b>✓</b><b>×</b><b>?</b></div></div></div>
 <div class="workspace">
-<form id="form" class="panel">
+<form id="form" class="panel" autocomplete="off">
 <div class="panel-title"><h2>Source texts</h2><button type="button" class="secondary" id="example"><span aria-hidden="true">↻</span> Load example</button></div>
 <div class="editors">
 <div class="field">
@@ -25,8 +26,10 @@
 </div>
 <div class="field"><label for="answer">AI answer</label><textarea id="answer" required spellcheck="false" placeholder="Paste the answer you want to check."></textarea><small id="answer-count"></small></div>
 </div>
-<div class="actions"><div><label for="mode">Check mode</label><select id="mode"><option value="auto">Automatic</option><option value="semantic">Semantic</option><option value="baseline">Exact match</option></select></div><button class="primary" id="check">Check claims</button></div>
+<div class="actions"><div><label for="mode">Check mode</label><select id="mode"><option value="auto">Automatic</option><option value="semantic">Semantic</option><option value="baseline">Exact match</option></select></div><div class="action-buttons"><button type="button" class="secondary" id="clear">Clear inputs</button><button class="primary" id="check">Check claims</button></div></div>
 <p class="error" role="alert" id="error" hidden></p>
+<div class="source-review" id="source-review" hidden><button type="button" class="locate" id="inspect-source">Locate flagged text</button></div>
+<p class="privacy-note">Files and text are sent to the checker server for this review. Use sample or redacted documents in the public demo.</p>
 </form>
 <section class="results" aria-labelledby="review-title"><div class="result-title"><h2 id="review-title">Claim review</h2><span id="engine"></span></div>
 <div id="status" role="status"></div><div id="metrics" class="metrics" hidden></div><p class="notice" id="notice" hidden></p><div id="cards"></div>
@@ -38,5 +41,7 @@
 <h3>Check each claim</h3><p>A pretrained DeBERTa classifier compares each retrieved passage with the claim. The engine checks deadlines, units and conditions before assigning a verdict. Conflicting or weak evidence can leave a claim unresolved.</p>
 <h3>Calculate from issue registers</h3><p>For supported register layouts, the checker counts unique issues and compares response and closure timestamps. It shows the calculation and source rows used.</p>
 <h3>Inspect the evidence</h3><p>Use “Locate in policy” to select the exact source text. Exact match mode uses the deterministic checker. Automatic mode uses it if the semantic models are unavailable.</p>
+<h3>Review source instructions</h3><p>Checks pause when the source contains phrases that appear to direct the checker. Inspect the highlighted text and supply a relevant excerpt before retrying. This screen recognizes common phrases and can flag legitimate quotations.</p>
+<button type="button" class="secondary" id="safety-example">Try the source safety example</button>
 </dialog>
 </body></html>

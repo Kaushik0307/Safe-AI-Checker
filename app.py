@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from starlette.concurrency import run_in_threadpool
 
 from model_runtime import CpuModels, ModelSetupError
+from safeguards import SecurityHeaders, error, read_body, source_instruction_spans
 from semantic_grounding import MAX_CLAIMS, VERDICTS, ClaimResult, SemanticEngine, TextLimitError, check_baseline, split_claims
 from tabular_grounding import check_issue_register
 
@@ -53,23 +54,16 @@ class CheckOutput(BaseModel):
     claims: list[ClaimResult]
 
 
-def _error(status: int, code: str, message: str) -> HTTPException:
-    return HTTPException(status, detail={"code": code, "message": message})
-
-
 async def _read_input(request: Request) -> CheckInput:
-    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
-        raise _error(415, "invalid_content_type", "Send an application/json request.")
-    body = bytearray()
-    async for chunk in request.stream():
-        if len(body) + len(chunk) > MAX_REQUEST_BYTES:
-            raise _error(413, "request_too_large", "The JSON request exceeds 220 KiB.")
-        body.extend(chunk)
+    body = await read_body(
+        request, media_type="application/json", max_bytes=MAX_REQUEST_BYTES,
+        too_large=error(413, "request_too_large", "The JSON request exceeds 220 KiB."),
+    )
     try:
         return CheckInput.model_validate_json(body)
-    except ValidationError as error:
+    except ValidationError as validation_error:
         details = []
-        for item in error.errors(include_input=False, include_context=False, include_url=False):
+        for item in validation_error.errors(include_input=False, include_context=False, include_url=False):
             field = item["loc"][0] if item["loc"] else None
             if field in {"reference", "answer"}:
                 limit = CheckInput.model_fields[field].metadata[-1].max_length
@@ -78,7 +72,7 @@ async def _read_input(request: Request) -> CheckInput:
                 details.append("mode must be auto, semantic, or baseline.")
             else:
                 details.append("Send valid JSON with reference, answer, and an optional mode.")
-        raise _error(422, "invalid_input", " ".join(dict.fromkeys(details))) from None
+        raise error(422, "invalid_input", " ".join(dict.fromkeys(details))) from None
 
 
 class Checker:
@@ -164,6 +158,7 @@ def create_app(checker: Checker | None = None) -> FastAPI:
             allow_methods=["GET", "POST"],
             allow_headers=["Content-Type"],
         )
+    api.add_middleware(SecurityHeaders)
     service = checker or Checker()
     capacity = anyio.CapacityLimiter(1)
 
@@ -191,19 +186,26 @@ def create_app(checker: Checker | None = None) -> FastAPI:
     )
     async def check(request: Request):
         payload = await _read_input(request)
+        spans = source_instruction_spans(payload.reference)
+        if spans:
+            raise error(
+                422, "review_source_instructions",
+                "Review the highlighted source text before checking. It appears to tell the checker what verdict to give or which instructions to ignore.",
+                spans=spans,
+            )
         try:
             capacity.acquire_nowait()
         except anyio.WouldBlock:
-            raise _error(503, "checker_busy", "A check is already running. Try again shortly.") from None
+            raise error(503, "checker_busy", "A check is already running. Try again shortly.") from None
         try:
             return await run_in_threadpool(service.check, payload)
         except ModelSetupError:
-            raise _error(503, "model_setup_required", SETUP_MESSAGE) from None
-        except TextLimitError as error:
-            raise _error(422, "text_limit", str(error)) from None
+            raise error(503, "model_setup_required", SETUP_MESSAGE) from None
+        except TextLimitError as limit_error:
+            raise error(422, "text_limit", str(limit_error)) from None
         except Exception:
             # Exception details may include policy or answer text.
-            raise _error(500, "check_failed", "The checker could not complete this request.") from None
+            raise error(500, "check_failed", "The checker could not complete this request.") from None
         finally:
             capacity.release()
 
