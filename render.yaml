@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: safe-ai-checker-api
+    runtime: python
+    plan: free
+    branch: main
+    buildCommand: pip install -r requirements-hosted.txt && python hosted_models.py
+    startCommand: python -m uvicorn review_app:app --host 0.0.0.0 --port "$PORT" --no-access-log
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.13.2"
+      - key: GROUNDCHECK_MODEL_RUNTIME
+        value: onnx
+      - key: OPENBLAS_NUM_THREADS
+        value: "1"
+      - key: TOKENIZERS_PARALLELISM
+        value: "false"

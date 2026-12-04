@@ -1,0 +1,7 @@
+__pycache__/
+.venv/
+.models/
+.model-deps/
+.document-deps/
+.vercel/
+dist/

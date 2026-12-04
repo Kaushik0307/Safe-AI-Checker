@@ -1,0 +1,213 @@
+"""Local JSON API for the Policy Grounding Checker."""
+
+from collections import Counter
+import os
+from typing import Literal
+
+import anyio
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from starlette.concurrency import run_in_threadpool
+
+from model_runtime import CpuModels, ModelSetupError
+from semantic_grounding import MAX_CLAIMS, VERDICTS, ClaimResult, SemanticEngine, TextLimitError, check_baseline, split_claims
+from tabular_grounding import check_issue_register
+
+
+Mode = Literal["auto", "semantic", "baseline"]
+MAX_REQUEST_BYTES = 220 * 1024
+SETUP_MESSAGE = "Install requirements-semantic.txt, run setup_models.py, and restart the API."
+EXAMPLE = {
+    "reference": (
+        "A receipt is required for every return. "
+        "Customers may return unopened items within 30 days."
+    ),
+    "answer": (
+        "You must provide a receipt whenever you return an item. "
+        "You can return unopened items within 60 days. "
+        "Return shipping is free."
+    ),
+}
+
+
+class CheckInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    reference: str = Field(min_length=1, max_length=12_000)
+    answer: str = Field(min_length=1, max_length=4_000)
+    mode: Mode = "auto"
+
+    @field_validator("reference", "answer")
+    @classmethod
+    def require_text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Provide non-blank text.")
+        return value
+
+
+class CheckOutput(BaseModel):
+    mode: Literal["semantic", "baseline", "table"]
+    notice: str | None = None
+    summary: dict[str, int]
+    claims: list[ClaimResult]
+
+
+def _error(status: int, code: str, message: str) -> HTTPException:
+    return HTTPException(status, detail={"code": code, "message": message})
+
+
+async def _read_input(request: Request) -> CheckInput:
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+        raise _error(415, "invalid_content_type", "Send an application/json request.")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_REQUEST_BYTES:
+            raise _error(413, "request_too_large", "The JSON request exceeds 220 KiB.")
+        body.extend(chunk)
+    try:
+        return CheckInput.model_validate_json(body)
+    except ValidationError as error:
+        details = []
+        for item in error.errors(include_input=False, include_context=False, include_url=False):
+            field = item["loc"][0] if item["loc"] else None
+            if field in {"reference", "answer"}:
+                limit = CheckInput.model_fields[field].metadata[-1].max_length
+                details.append(f"{field} must be non-blank text of at most {limit:,} characters.")
+            elif field == "mode":
+                details.append("mode must be auto, semantic, or baseline.")
+            else:
+                details.append("Send valid JSON with reference, answer, and an optional mode.")
+        raise _error(422, "invalid_input", " ".join(dict.fromkeys(details))) from None
+
+
+class Checker:
+    def __init__(self, load_models=None):
+        if load_models is None and os.getenv("GROUNDCHECK_MODEL_RUNTIME") == "onnx":
+            from hosted_models import HostedModels
+
+            load_models = HostedModels
+        self._load_models = load_models or CpuModels
+        self._engine = None
+        self.semantic_status = "not_loaded"
+
+    def _semantic_engine(self):
+        if self.semantic_status == "unavailable":
+            raise ModelSetupError(SETUP_MESSAGE)
+        if self._engine is None:
+            self.semantic_status = "loading"
+            try:
+                self._engine = SemanticEngine(self._load_models())
+            except ModelSetupError:
+                self.semantic_status = "unavailable"
+                raise
+            self.semantic_status = "ready"
+        return self._engine
+
+    def check(self, payload: CheckInput) -> CheckOutput:
+        engine = None
+        notice = None
+        table_results = {}
+        if payload.mode != "baseline":
+            spans = split_claims(payload.answer)
+            if len(spans) > MAX_CLAIMS:
+                raise TextLimitError(f"Use at most {MAX_CLAIMS} answer claims.")
+            table_results = check_issue_register(payload.reference, payload.answer)
+            if table_results and len(table_results) == len(spans):
+                return self._output("table", list(table_results.values()))
+            try:
+                engine = self._semantic_engine()
+            except ModelSetupError:
+                if payload.mode == "semantic":
+                    raise
+                notice = "Semantic mode is unavailable. " + SETUP_MESSAGE
+
+        if engine is None:
+            mode = "baseline"
+            claims = check_baseline(payload.reference, payload.answer)
+        else:
+            mode = "semantic"
+            claims = engine.check(payload.reference, payload.answer)
+        if table_results:
+            # The exact-match fallback can keep multiple clauses in one span.
+            # Preserve the independent claims when a register resolved any of them.
+            if engine is None:
+                results = {}
+                for span in spans:
+                    matched = check_baseline(payload.reference, span.text)
+                    if matched:
+                        item = matched[0]
+                        results[span.start] = ClaimResult(span, item.verdict, item.explanation, item.evidence, item.candidates)
+            else:
+                results = {claim.claim.start: claim for claim in claims}
+            results.update(table_results)
+            claims = [results[start] for start in sorted(results)]
+        return self._output(mode, claims, notice)
+
+    @staticmethod
+    def _output(mode, claims, notice=None):
+        counts = Counter(claim.verdict for claim in claims)
+        return CheckOutput(
+            mode=mode, notice=notice,
+            summary={verdict: counts[verdict] for verdict in VERDICTS},
+            claims=claims,
+        )
+
+
+def create_app(checker: Checker | None = None) -> FastAPI:
+    api = FastAPI(title="Policy Grounding Checker", version="1.0.0")
+    origins = [origin.strip().rstrip("/") for origin in os.getenv("GROUNDCHECK_WEB_ORIGINS", "").split(",") if origin.strip()]
+    if origins:
+        api.add_middleware(
+            CORSMiddleware,
+            allow_origins=origins,
+            allow_methods=["GET", "POST"],
+            allow_headers=["Content-Type"],
+        )
+    service = checker or Checker()
+    capacity = anyio.CapacityLimiter(1)
+
+    @api.get("/")
+    async def index():
+        return {"service": api.title, "docs": "/docs", "check": "/api/check"}
+
+    @api.get("/healthz")
+    async def health():
+        return {"status": "ok", "semantic": service.semantic_status}
+
+    @api.get("/api/example")
+    async def example():
+        return EXAMPLE
+
+    @api.post(
+        "/api/check",
+        response_model=CheckOutput,
+        openapi_extra={
+            "requestBody": {
+                "required": True,
+                "content": {"application/json": {"schema": CheckInput.model_json_schema()}},
+            },
+        },
+    )
+    async def check(request: Request):
+        payload = await _read_input(request)
+        try:
+            capacity.acquire_nowait()
+        except anyio.WouldBlock:
+            raise _error(503, "checker_busy", "A check is already running. Try again shortly.") from None
+        try:
+            return await run_in_threadpool(service.check, payload)
+        except ModelSetupError:
+            raise _error(503, "model_setup_required", SETUP_MESSAGE) from None
+        except TextLimitError as error:
+            raise _error(422, "text_limit", str(error)) from None
+        except Exception:
+            # Exception details may include policy or answer text.
+            raise _error(500, "check_failed", "The checker could not complete this request.") from None
+        finally:
+            capacity.release()
+
+    return api
+
+
+app = create_app()

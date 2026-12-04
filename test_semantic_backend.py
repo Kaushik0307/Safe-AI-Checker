@@ -1,0 +1,168 @@
+import unittest
+
+from fastapi.testclient import TestClient
+
+from app import EXAMPLE, MAX_REQUEST_BYTES, Checker, create_app
+from model_runtime import ModelSetupError
+from semantic_grounding import SemanticEngine, split_claims, split_reference
+
+
+class ScriptedModels:
+    """Exercise engine decisions without downloads. Real models run in the evaluation."""
+
+    def similarities(self, passages, claims):
+        return [[0.64] * len(passages) for _ in claims]
+
+    def infer(self, pairs):
+        results = []
+        for premise, claim in pairs:
+            label = "neutral"
+            if "receipt" in premise.lower() and "receipt" in claim.lower():
+                label = "entailment"
+            if "receipt" in premise.lower() and claim == "Return shipping is free.":
+                label = "contradiction"
+            if claim == "The store pays return shipping.":
+                if premise == claim:
+                    label = "entailment"
+                if "does not pay return shipping" in premise:
+                    label = "contradiction"
+            results.append({
+                name: 0.98 if name == label else 0.01
+                for name in ("entailment", "contradiction", "neutral")
+            })
+        return results
+
+
+def unavailable_models():
+    raise ModelSetupError("The models are unavailable in this test.")
+
+
+class EngineTests(unittest.TestCase):
+    def test_passage_context_and_offsets(self):
+        reference = "# Returns\r\nFor online orders:\r\n1. Keep your café receipt.\r\n2. Wait for confirmation."
+        passages = split_reference(reference)
+        self.assertEqual(len(passages), 2)
+        self.assertEqual(passages[0].section, "Returns")
+        self.assertEqual([span.text for span in passages[0].context], ["Returns", "For online orders:"])
+        for passage in passages:
+            for span in (passage, *passage.context):
+                self.assertEqual(reference[span.start:span.end], span.text)
+        self.assertEqual(split_reference(reference), passages)
+
+    def test_splits_independent_claims_and_preserves_shared_context(self):
+        answer = "Refunds are available, and shipping is free. If the item is unopened, you can return it and the store will pay."
+        claims = split_claims(answer)
+        self.assertEqual([span.text for span in claims], [
+            "Refunds are available",
+            "shipping is free.",
+            "If the item is unopened, you can return it and the store will pay.",
+        ])
+        for claim in claims:
+            self.assertEqual(answer[claim.start:claim.end], claim.text)
+
+    def test_conflict_returns_both_original_passages(self):
+        reference = "The store pays return shipping. The store does not pay return shipping."
+        result, = SemanticEngine(ScriptedModels()).check(reference, "The store pays return shipping.")
+        self.assertEqual(result.verdict, "Insufficient evidence")
+        self.assertEqual([entry.passage.text for entry in result.evidence], [
+            "The store pays return shipping.", "The store does not pay return shipping.",
+        ])
+        self.assertEqual([entry.assessment for entry in result.evidence], ["entailment", "contradiction"])
+
+    def test_only_calls_extended_deadline_contradicted_with_matching_scope(self):
+        engine = SemanticEngine(ScriptedModels())
+        reference = "Customers may return unopened items within 30 days."
+        cases = (
+            ("You can return unopened items within 60 days.", "Contradicted"),
+            ("You can return any item within 60 days.", "Insufficient evidence"),
+            ("You can return unopened items within 10 days.", "Insufficient evidence"),
+        )
+        for answer, expected in cases:
+            with self.subTest(answer=answer):
+                result, = engine.check(reference, answer)
+                self.assertEqual(result.verdict, expected)
+
+    def test_omitting_a_neighboring_exception_blocks_entailment(self):
+        reference = "A receipt is required for every return. However, this rule does not apply to warranty claims."
+        result, = SemanticEngine(ScriptedModels()).check(reference, "A receipt is required for every return.")
+        self.assertEqual(result.verdict, "Insufficient evidence")
+        self.assertIn("exception", result.explanation)
+
+
+class APITests(unittest.TestCase):
+    def test_compound_register_answer_has_four_independent_verdicts(self):
+        reference = (
+            "Issue ID | Issue description | Response Date & Time | Closed Date & Time\n\n"
+            "A | Dashboard filter | 01-01-2026 09.00 | 03-01-2026 09.00\n\n"
+            "B | Login error | 01-01-2026 09.00 | 02-01-2026 10.00\n\n"
+            "C | Export format | 01-01-2026 09.00 | 01-01-2026 10.00"
+        )
+        answer = (
+            "All the issues have been resolved and the resolution happened mostly in one day after the response , "
+            "there are still some dashboard issues left - total issues are 4 ."
+        )
+        with TestClient(create_app(Checker(unavailable_models))) as client:
+            response = client.post("/api/check", json={"reference": reference, "answer": answer})
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result["mode"], "table")
+        self.assertEqual([claim["verdict"] for claim in result["claims"]], [
+            "Supported", "Contradicted", "Contradicted", "Contradicted",
+        ])
+        self.assertIn("1 of 3", result["claims"][1]["explanation"])
+        for claim in result["claims"]:
+            for match in claim["evidence"]:
+                span = match["passage"]
+                self.assertEqual(reference[span["start"]:span["end"]], span["text"])
+
+    def test_semantic_example_reuses_models_and_returns_ranked_source(self):
+        loads = []
+
+        def load():
+            loads.append(True)
+            return ScriptedModels()
+
+        with TestClient(create_app(Checker(load))) as client:
+            self.assertEqual(client.get("/healthz").json()["semantic"], "not_loaded")
+            example = client.get("/api/example").json()
+            for _ in range(2):
+                response = client.post("/api/check", json=example)
+                self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(client.get("/healthz").json()["semantic"], "ready")
+
+        self.assertEqual(len(loads), 1)
+        payload = response.json()
+        self.assertEqual(payload["mode"], "semantic")
+        self.assertEqual(payload["summary"], {"Supported": 1, "Contradicted": 1, "Insufficient evidence": 1})
+        for claim in payload["claims"]:
+            for candidate in claim["candidates"]:
+                source = candidate["passage"]
+                self.assertGreaterEqual(candidate["rank"], 1)
+                self.assertEqual(example["reference"][source["start"]:source["end"]], source["text"])
+
+    def test_fallback_and_required_semantic_modes(self):
+        with TestClient(create_app(Checker(unavailable_models))) as client:
+            automatic = client.post("/api/check", json=EXAMPLE)
+            explicit = client.post("/api/check", json={**EXAMPLE, "mode": "semantic"})
+            baseline = client.post("/api/check", json={**EXAMPLE, "mode": "baseline"})
+        self.assertEqual(automatic.status_code, 200)
+        self.assertEqual(automatic.json()["mode"], "baseline")
+        self.assertIn("Semantic mode is unavailable", automatic.json()["notice"])
+        self.assertEqual(baseline.status_code, 200)
+        self.assertIsNone(baseline.json()["notice"])
+        self.assertEqual(explicit.status_code, 503)
+        self.assertEqual(explicit.json()["detail"]["code"], "model_setup_required")
+
+    def test_bad_inputs_have_sanitized_errors(self):
+        with TestClient(create_app(Checker(unavailable_models))) as client:
+            invalid = client.post("/api/check", json={"reference": " ", "answer": "private fixture"})
+            malformed = client.post("/api/check", content=b"{invalid", headers={"content-type": "application/json"})
+            oversized = client.post(
+                "/api/check",
+                content=b"x" * (MAX_REQUEST_BYTES + 1),
+                headers={"content-type": "application/json"},
+            )
+        self.assertEqual(invalid.status_code, 422)
+        self.assertNotIn("private fixture", invalid.text)
+        self.assertEqual(malformed.status_code, 422)
+        self.assertEqual(oversized.status_code, 413)

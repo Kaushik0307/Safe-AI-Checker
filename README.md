@@ -1,1 +1,107 @@
-# Safe-AI-Checker
+# Grounded or not
+
+## Browser workspace
+
+After completing model setup below, install the document parsers and start the local review workspace from the project root.
+
+```sh
+python -m pip install -r requirements-documents.txt
+python -m uvicorn review_app:app --host 127.0.0.1 --port 8001 --no-access-log
+```
+
+Open [the local workspace](http://127.0.0.1:8001/review/). Choose **Load example** to run the three-claim example against the API. For your own review, supply a reference and answer, then choose **Check claims**. **Locate in policy** selects the exact evidence excerpt in the reference text.
+
+Choose **Upload document** to extract a reference from a PDF, DOCX, PPTX, XLSX, TXT, Markdown, CSV, TSV, HTML, PNG, JPEG, WebP, BMP, or TIFF file. The local parser fills the editable reference field. PDF pages without readable text and standalone images use OCR. OCR can misread small or blurry text, so review the extracted text before checking the answer. Evidence can show the original PDF page, slide, or worksheet while the extracted text is intact.
+
+Uploads are limited to 12 MiB and 80,000 extracted characters. PDF and PowerPoint imports accept up to 60 pages or slides. OCR accepts up to 12 pages per document. The checker accepts up to 12,000 reference characters per run, so longer documents can be imported and narrowed to the relevant section. Uploaded files are processed in memory.
+
+Excel issue registers with identifier, description, response timestamp, and closure timestamp columns can also answer supported aggregate questions. The checker counts distinct records and measures response-to-closure elapsed time from comparable timestamps. It shows the header and representative evidence rows. A blank closure date does not by itself establish that an issue is still open.
+
+## Hosted deployment
+
+The Render blueprint runs the API and document parsers with a smaller quantized ONNX semantic model. The Vercel build serves the browser UI and uses `GROUNDCHECK_API_ORIGIN` as the Render HTTPS origin.
+
+1. Deploy `render.yaml` from GitHub on Render and confirm `/healthz` responds.
+2. Import the same repository on Vercel. Set `GROUNDCHECK_API_ORIGIN` to your Render service origin and deploy.
+3. Set `GROUNDCHECK_WEB_ORIGINS` on Render to the exact Vercel origin and redeploy.
+4. Open the Vercel app and run the example. Confirm the verdicts and locate an evidence excerpt.
+
+Free Render services can take about a minute to wake after inactivity. Public uploads go to the configured API for extraction and checking.
+
+## CLI demo
+
+From the project root, run the demo with Python 3.10 or later. It uses only the standard library.
+
+```sh
+python grounded.py --demo
+```
+
+The three examples were drafted with Codex. They show a supported receipt rule, an unsupported change from a 30-day deadline to 60 days, and a mixed answer that gives the correct deadline and adds a promise of free return shipping.
+
+## Tests and custom inputs
+
+```sh
+python -m unittest -v test_grounded
+python grounded.py --reference policy.txt --answer answer.txt
+```
+
+The two tests check the demo verdicts and evidence and exercise the custom-file CLI. For your own check, supply two UTF-8 plain-text files. Put the policy or reference document in `policy.txt` and the answer you want checked in `answer.txt`. You can pass paths to files stored elsewhere.
+
+## How matching works
+
+The checker splits both inputs into sentences and list items and keeps compound statements together. It normalizes capitalization in ordinary prose, whitespace, list markers, and an optional final period. It preserves word order, internal punctuation, numbers, and the case of quantity units.
+
+A claim is **Supported** when its full normalized text matches a single reference passage. The checker returns the original passage as evidence. **Unsupported** means the checker found no matching passage in the supplied reference.
+
+## CLI baseline limitation
+
+| | |
+| --- | --- |
+| Policy | A receipt is required for every return. |
+| Answer | You must provide a receipt whenever you return an item. |
+| Actual verdict | Unsupported |
+
+The paraphrase preserves the meaning, but the wording differs. The semantic API below checks this case with an inference model.
+
+## Grounding API
+
+Install the dependencies into a Python environment, download the models, and start the API.
+
+```sh
+python -m pip install -r requirements-semantic.txt
+python setup_models.py
+python -m uvicorn app:app --host 127.0.0.1 --port 8000 --no-access-log
+```
+
+The first setup downloads roughly 660 MB of model weights. Checks run locally on CPU. The first semantic request loads both models, and subsequent requests reuse them. For deterministic mode alone, install `requirements.txt` and run the same Uvicorn command.
+
+Open `http://127.0.0.1:8000/docs` to exercise the API. `GET /api/example` supplies a synthetic policy and three claims. `POST /api/check` accepts JSON with `reference`, `answer`, and optional `mode`. Use `auto` for semantic mode with a labeled fallback, `semantic` to require both models, or `baseline` for exact matching. `GET /healthz` reports the model load state.
+
+Each check returns the mode used, a verdict summary, and ordered claims with explanations, evidence, and ranked candidates. The semantic verdicts are **Supported**, **Contradicted**, and **Insufficient evidence**. Conflicting credible passages appear together in the evidence. Each passage and its context includes a half-open offset range into the original reference in Unicode code points. When using JavaScript, translate those ranges before selecting text in a textarea, which uses UTF-16 code units.
+
+The API accepts up to 12,000 reference characters and 4,000 answer characters, with at most 150 policy passages and 24 claims. It handles one check at a time per server process and returns a structured `503` if the checker is busy. Submitted text is used for the current check in memory.
+
+## Semantic evaluation
+
+BM25 and [MiniLM](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2) generate rankings that are combined using reciprocal rank fusion. [DeBERTa](https://huggingface.co/cross-encoder/nli-deberta-v3-small) evaluates the retrieved policy as the premise and each claim as the hypothesis. The engine verifies the checkpoint's label order and applies narrow deadline, quantity, and qualification checks. It abstains when evidence is weak, conflicting, or too long for the model.
+
+```sh
+python -m unittest -v
+python evaluate_grounding.py --split all
+```
+
+The evaluation uses 4 development checks and 16 separate evaluation checks. The cases are synthetic, hand-labeled policy and answer pairs drafted with Codex, separate from the CLI demos. The report includes per-verdict precision and recall, false Supported cases, candidate and returned-evidence misses, and warm CPU latency.
+
+### Measured results
+
+The real models matched the expected verdicts on all four development checks. DeBERTa classified the receipt paraphrase as entailment and the longer deadline as contradiction. It also predicted entailment after the answer dropped an eligibility condition, and contradiction when it compared the shipping promise with the receipt rule. The qualification and topic checks changed those last two verdicts to Insufficient evidence.
+
+| Verdict | Baseline precision | Baseline recall | Semantic precision | Semantic recall |
+| --- | ---: | ---: | ---: | ---: |
+| Supported | 1/3 | 1/6 | 6/6 | 6/6 |
+| Contradicted | No predictions | 0/4 | 4/4 | 4/4 |
+| Insufficient evidence | 4/13 | 4/6 | 6/6 | 6/6 |
+
+These are the final rerun figures for the 16 evaluation checks. The first semantic run incorrectly supported an answer that omitted a nearby exception. The final run includes a targeted fix for that case, so the final figures describe a regression rerun. The baseline produced two false Supported verdicts and missed candidates for 10 of 11 evidence cases. The semantic engine had zero false Supported verdicts and zero candidate or returned-evidence misses on the rerun. Warm median and p95 CPU latency were about 201 ms and 387 ms for semantic mode, compared with under 1 ms for the baseline on this sample.
+
+The strongest remaining limitation is scope. The model can read a qualified rule as broader than it is, and the engine's exception checks cover explicit wording and nearby context. Exceptions expressed indirectly or in a distant section can still be missed.

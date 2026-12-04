@@ -1,0 +1,397 @@
+"""Retrieve policy passages and classify claims with conservative evidence rules."""
+
+import math
+import re
+from collections import Counter
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Literal
+
+import grounded
+from model_runtime import CpuModels
+
+
+Verdict = Literal["Supported", "Contradicted", "Insufficient evidence"]
+SUPPORTED: Verdict = "Supported"
+CONTRADICTED: Verdict = "Contradicted"
+INSUFFICIENT: Verdict = "Insufficient evidence"
+VERDICTS = (SUPPORTED, CONTRADICTED, INSUFFICIENT)
+THRESHOLDS = {"entailment": 0.88, "contradiction": 0.88}
+TOP_K = 5
+MAX_PASSAGES = 150
+MAX_CLAIMS = 24
+
+HEADING = re.compile(r"^[ \t]*(#{1,6})[ \t]+([^\n]+)$", re.MULTILINE)
+LIST_LINE = re.compile(r"(?m)^[ \t]*(?:[-*+•]|\d+[.)])[ \t]+")
+EXCEPTION = re.compile(
+    r"^(?:except\b|unless\b|however\b|this (?:rule|limit|policy) does not apply\b)",
+    re.I,
+)
+CONDITION = re.compile(r"\b(?:if|unless|except|when(?:ever)?|only|provided|until|where)\b", re.I)
+FINITE_VERB = r"\b(?:is|are|was|were|can|may|must|will|shall|has|have|had|does|do|did|happened|remains?|remained)\b"
+CLAUSE_BREAK = re.compile(
+    r"(?:\s*,?\s+(?:and|but)\s+|\s*[,;]\s+|\s+[-–—]\s+)"
+    r"(?=(?:[\w'-]+\s+){1,7}" + FINITE_VERB + r")",
+    re.I,
+)
+QUANTITY = re.compile(
+    r"(?<!\w)(?P<value>-?\d+(?:[.,]\d+)*)"
+    r"(?:\s*(?P<unit>%|[a-zA-Zµμ°]+\b))?"
+)
+DEADLINE = re.compile(r"\bwithin\s+(\d+(?:\.\d+)?)\s+(days?|hours?|weeks?)\b")
+SIZE_FACT = re.compile(
+    r"(?:the )?(maximum [\w ]+ size) is (\d+(?:\.\d+)?) (Mb|MB|Gb|GB)"
+)
+SIZE_IN_BITS = {"Mb": 10**6, "MB": 8 * 10**6, "Gb": 10**9, "GB": 8 * 10**9}
+PAYMENT = re.compile(r"(.+?)\s+pays?\s+(.+?)(?:\s+for\s+(.+))?")
+SHIPPING = re.compile(r"\b(?:ship(?:s|ped|ping)?|postage|deliver(?:y|ies)|freight|mailing|sending back)\b", re.I)
+COST = re.compile(r"\b(?:free|fees?|costs?|charg(?:e|es|ed)|pay(?:s|ing)?|paid|covers?|covered)\b", re.I)
+STOPWORDS = frozenset("a an and are as at be by can for in is it may of on or the to was will with you your".split())
+EXCEPTION_CUES = frozenset("apply does except however never no not policy rule limit this unless".split())
+
+
+@dataclass(frozen=True)
+class Span:
+    text: str
+    start: int
+    end: int
+
+
+@dataclass(frozen=True)
+class Passage:
+    id: str
+    text: str
+    start: int
+    end: int
+    section: str | None = None
+    context: tuple[Span, ...] = ()
+
+    @property
+    def premise(self) -> str:
+        return "\n".join([*(span.text for span in self.context), self.text])
+
+
+@dataclass(frozen=True)
+class Candidate:
+    passage: Passage
+    rank: int
+    assessment: str
+
+
+@dataclass(frozen=True)
+class ClaimResult:
+    claim: Span
+    verdict: Verdict
+    explanation: str
+    evidence: tuple[Candidate, ...] = ()
+    candidates: tuple[Candidate, ...] = ()
+
+
+class TextLimitError(ValueError):
+    """The text cannot be processed within the request's claim or passage limits."""
+
+
+def _located_passages(text: str, offset: int = 0):
+    cursor = 0
+    for passage in grounded._split_passages(text):
+        start = text.index(passage, cursor)
+        cursor = start + len(passage)
+        yield Span(passage, offset + start, offset + cursor)
+
+
+def _sections(reference: str):
+    cursor = 0
+    headings: list[tuple[int, Span]] = []
+    for heading in HEADING.finditer(reference):
+        yield cursor, heading.start(), tuple(span for _, span in headings)
+        depth = len(heading[1])
+        while headings and headings[-1][0] >= depth:
+            headings.pop()
+        title = heading[2].rstrip()
+        headings.append((depth, Span(title, heading.start(2), heading.start(2) + len(title))))
+        cursor = heading.end()
+    yield cursor, len(reference), tuple(span for _, span in headings)
+
+
+def split_reference(reference: str) -> list[Passage]:
+    passages = []
+    for start, end, headings in _sections(reference):
+        section = " / ".join(heading.text for heading in headings) or None
+        spans = list(_located_passages(reference[start:end], start))
+        lead = None
+        previous_end = start
+        for index, span in enumerate(spans):
+            listed = bool(LIST_LINE.match(span.text))
+            if not listed and "\n\n" in reference[previous_end:span.start].replace("\r\n", "\n"):
+                lead = None
+            if span.text.endswith(":") and index + 1 < len(spans) and LIST_LINE.match(spans[index + 1].text):
+                lead = span
+                previous_end = span.end
+                continue
+            context = headings + ((lead,) if listed and lead is not None else ())
+            body = grounded.LIST_MARKER.sub("", span.text, count=1)
+            if EXCEPTION.match(body) and passages and passages[-1].section == section:
+                previous = passages[-1]
+                gap = reference[previous.end:span.start].replace("\r\n", "\n")
+                if "\n\n" not in gap or body.lower().startswith("this "):
+                    passages[-1] = Passage(
+                        previous.id, reference[previous.start:span.end],
+                        previous.start, span.end, section, previous.context,
+                    )
+                    previous_end = span.end
+                    continue
+            passages.append(Passage(f"p{span.start}", span.text, span.start, span.end, section, context))
+            previous_end = span.end
+            if not listed:
+                lead = None
+    return passages
+
+
+def split_claims(answer: str) -> list[Span]:
+    claims = []
+    for span in _located_passages(answer):
+        cursor = 0
+        # Conditions and quotations can govern multiple clauses.
+        if not CONDITION.search(span.text) and not re.search(r'["“”]', span.text):
+            for boundary in CLAUSE_BREAK.finditer(span.text):
+                left = span.text[cursor:boundary.start()].rstrip()
+                if re.search(FINITE_VERB, left, re.I):
+                    claims.append(Span(left, span.start + cursor, span.start + cursor + len(left)))
+                    cursor = boundary.end()
+        claims.append(Span(span.text[cursor:], span.start + cursor, span.end))
+    return claims
+
+
+def _terms(text: str) -> list[str]:
+    return [
+        term for term in re.findall(r"\w+(?:\.\d+)?", text.lower())
+        if term not in STOPWORDS
+    ]
+
+
+class BM25:
+    def __init__(self, passages: list[str]):
+        self.documents = [Counter(_terms(passage)) for passage in passages]
+        self.lengths = [sum(document.values()) for document in self.documents]
+        self.average = max(1, sum(self.lengths) / len(self.lengths))
+        frequencies = Counter(term for document in self.documents for term in document)
+        self.idf = {
+            term: math.log1p((len(passages) - count + 0.5) / (count + 0.5))
+            for term, count in frequencies.items()
+        }
+
+    def score(self, claim: str) -> list[float]:
+        query = set(_terms(claim))
+        scores = []
+        for document, length in zip(self.documents, self.lengths, strict=True):
+            normalizer = 1.5 * (0.25 + 0.75 * length / self.average)
+            scores.append(sum(
+                self.idf[term] * (count * 2.5) / (count + normalizer)
+                for term in query if (count := document[term])
+            ))
+        return scores
+
+
+def _fuse(lexical: list[float], dense: list[float]) -> list[int]:
+    scores: Counter[int] = Counter()
+    for ranking in (lexical, dense):
+        order = sorted(range(len(ranking)), key=lambda index: (-ranking[index], index))
+        for rank, index in enumerate(order[:TOP_K * 2], 1):
+            if ranking[index] > 0:
+                scores[index] += 1 / (60 + rank)
+    return sorted(scores, key=lambda index: (-scores[index], index))[:TOP_K]
+
+
+def _quantities(text: str) -> tuple[tuple[str, str], ...]:
+    result = []
+    for line in text.splitlines():
+        content = grounded.LIST_MARKER.sub("", line.lstrip(), count=1)
+        for match in QUANTITY.finditer(content):
+            unit = match["unit"] or ""
+            if re.fullmatch(r"days?|hours?|weeks?|months?|years?|minutes?|seconds?", unit, re.I):
+                unit = unit.lower().rstrip("s")
+            result.append((match["value"], unit))
+    return tuple(result)
+
+
+def _prose(text: str) -> str:
+    return " ".join(grounded.LIST_MARKER.sub("", text, count=1).lower().split()).rstrip(".")
+
+
+def _extends_deadline(passage: Passage, claim: str) -> bool:
+    if len(_quantities(passage.text)) != 1 or len(_quantities(claim)) != 1:
+        return False
+    premise, hypothesis = _prose(passage.text), _prose(claim)
+    if passage.context:
+        return False
+    if any(re.search(r"\b(?:not|never|unless|except)\b", text) for text in (premise, hypothesis)):
+        return False
+    if not all(re.search(r"\b(?:may|can)\b", text) for text in (premise, hypothesis)):
+        return False
+    policy_limit, claim_limit = DEADLINE.search(premise), DEADLINE.search(hypothesis)
+    if policy_limit is None or claim_limit is None:
+        return False
+
+    def scope(text: str) -> str:
+        text = re.sub(r"^(?:customers|you) (?:may|can) ", "customer may ", text)
+        return DEADLINE.sub(lambda match: "within <limit> " + match[2].rstrip("s"), text)
+
+    return scope(premise) == scope(hypothesis) and Decimal(claim_limit[1]) > Decimal(policy_limit[1])
+
+
+def _changes_maximum_size(passage: Passage, claim: str) -> bool:
+    if passage.context:
+        return False
+
+    def parse(text: str):
+        content = grounded.LIST_MARKER.sub("", text, count=1)
+        words = " ".join(content.split()).rstrip(".").split(" ")
+        return SIZE_FACT.fullmatch(" ".join(word.lower() for word in words[:-1]) + " " + words[-1])
+
+    source, answer = parse(passage.text), parse(claim)
+    if source is None or answer is None or source[1] != answer[1]:
+        return False
+    return Decimal(source[2]) * SIZE_IN_BITS[source[3]] != Decimal(answer[2]) * SIZE_IN_BITS[answer[3]]
+
+
+def _roles_reversed(premise: str, claim: str) -> bool:
+    source = PAYMENT.fullmatch(_prose(premise))
+    answer = PAYMENT.fullmatch(_prose(claim))
+    if source is None or answer is None:
+        return False
+
+    def party(text: str) -> str:
+        return text.removeprefix("the ")
+
+    return (
+        party(source[1]) != party(source[2])
+        and party(source[1]) == party(answer[2])
+        and party(source[2]) == party(answer[1])
+        and source[3] == answer[3]
+    )
+
+
+def _omits_exception(passage: Passage, claim: str) -> bool:
+    spans = tuple(_located_passages(passage.text))
+    if len(spans) < 2:
+        return False
+    base_terms = set(_terms(spans[0].text))
+    claim_terms = set(_terms(claim))
+    for span in spans[1:]:
+        if EXCEPTION.match(_prose(span.text)):
+            scope = set(_terms(span.text)) - base_terms - EXCEPTION_CUES
+            if not scope or not scope.issubset(claim_terms):
+                return True
+    return False
+
+
+def _assess(passage: Passage, claim: str, cosine: float, lexical: float, scores) -> tuple[str, str]:
+    if _extends_deadline(passage, claim):
+        return "contradiction", "The claim extends the policy deadline under the same stated conditions."
+    if _changes_maximum_size(passage, claim):
+        return "contradiction", "The claim changes the stated maximum size after converting both quantities to bits."
+    if cosine < 0.32 and lexical == 0:
+        return "unrelated", "The passage has weak retrieval relevance."
+    if SHIPPING.search(claim) and COST.search(claim):
+        if not SHIPPING.search(passage.premise) or not COST.search(passage.premise):
+            return "unrelated", "The passage does not discuss shipping costs."
+    if _roles_reversed(passage.text, claim):
+        return "unresolved", "The claim switches payer and payee."
+    if _quantities(passage.premise) != _quantities(claim):
+        return "unresolved", "Quantities differ or are missing, and equivalent scope could not be verified."
+    if scores is None:
+        return "unresolved", "The pair exceeds the inference token limit."
+    label = max(scores, key=scores.get)
+    if label == "entailment":
+        if _omits_exception(passage, claim):
+            return "unresolved", "The claim omits a nearby policy exception."
+        # Specific policy qualifiers require explicit coverage.
+        qualifiers = set(re.findall(
+            r"\b(?:unopened|unused|sealed|eligible|only|unless|except|if|provided)\b",
+            passage.premise.lower(),
+        ))
+        if qualifiers.difference(re.findall(r"\w+", claim.lower())):
+            return "unresolved", "The claim omits a policy qualifier."
+    if label in THRESHOLDS and scores[label] >= THRESHOLDS[label]:
+        reason = {
+            "entailment": "The retrieved policy passage entails the claim.",
+            "contradiction": "The retrieved policy passage contradicts the claim.",
+        }
+        return label, reason[label]
+    return "unresolved", "The model found no strong entailment or contradiction."
+
+
+class SemanticEngine:
+    def __init__(self, models: CpuModels):
+        self.models = models
+
+    def check(self, reference: str, answer: str) -> list[ClaimResult]:
+        passages, claims = split_reference(reference), split_claims(answer)
+        _check_limits(passages, claims)
+        if not passages:
+            return [ClaimResult(claim, INSUFFICIENT, "The reference contains no policy passages.") for claim in claims]
+
+        premises = [passage.premise for passage in passages]
+        bm25 = BM25(premises)
+        dense = self.models.similarities(premises, [claim.text for claim in claims])
+        rankings = []
+        pairs = []
+        for claim, similarities in zip(claims, dense, strict=True):
+            lexical = bm25.score(claim.text)
+            ranking = _fuse(lexical, similarities)
+            rankings.append((ranking, lexical, similarities))
+            pairs.extend((premises[index], claim.text) for index in ranking)
+
+        scores = iter(self.models.infer(pairs))
+        results = []
+        for claim, (ranking, lexical, similarities) in zip(claims, rankings, strict=True):
+            candidates = []
+            entailments = []
+            contradictions = []
+            reasons = []
+            for rank, index in enumerate(ranking, 1):
+                passage = passages[index]
+                label, reason = _assess(passage, claim.text, similarities[index], lexical[index], next(scores))
+                candidate = Candidate(passage, rank, label)
+                candidates.append(candidate)
+                if label == "entailment":
+                    entailments.append((candidate, reason))
+                elif label == "contradiction":
+                    contradictions.append((candidate, reason))
+                if label != "unrelated":
+                    reasons.append(reason)
+            if entailments and contradictions:
+                evidence = (entailments[0][0], contradictions[0][0])
+                results.append(ClaimResult(claim, INSUFFICIENT, "Credible policy passages disagree.", evidence, tuple(candidates)))
+            elif entailments or contradictions:
+                match, explanation = (entailments or contradictions)[0]
+                verdict = SUPPORTED if entailments else CONTRADICTED
+                results.append(ClaimResult(claim, verdict, explanation, (match,), tuple(candidates)))
+            else:
+                reason = reasons[0] if reasons else "No sufficiently relevant policy passage was retrieved."
+                results.append(ClaimResult(claim, INSUFFICIENT, reason, candidates=tuple(candidates)))
+        return results
+
+
+def _check_limits(passages, claims):
+    if len(passages) > MAX_PASSAGES or len(claims) > MAX_CLAIMS:
+        raise TextLimitError(f"Use at most {MAX_PASSAGES} policy passages and {MAX_CLAIMS} answer claims.")
+
+
+def check_baseline(reference: str, answer: str) -> list[ClaimResult]:
+    passages = list(_located_passages(reference))
+    claims = list(_located_passages(answer))
+    _check_limits(passages, claims)
+    originals = {}
+    for span in passages:
+        originals.setdefault(span.text, span)
+    results = []
+    for claim, result in zip(claims, grounded.check_grounding(reference, answer), strict=True):
+        if result.evidence is None:
+            results.append(ClaimResult(claim, INSUFFICIENT, "No exact match in deterministic mode."))
+        else:
+            span = originals[result.evidence]
+            passage = Passage(f"p{span.start}", span.text, span.start, span.end)
+            evidence = Candidate(passage, 1, "exact match")
+            results.append(ClaimResult(claim, SUPPORTED, "The normalized passages match.", (evidence,), (evidence,)))
+    return results

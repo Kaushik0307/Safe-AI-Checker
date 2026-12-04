@@ -1,0 +1,2 @@
+-r requirements-documents.txt
+tokenizers>=0.21,<1
