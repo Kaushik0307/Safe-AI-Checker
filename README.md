@@ -1,5 +1,7 @@
 # Grounded or not
 
+Try [Groundcheck live](https://safe-ai-checker.vercel.app/) with the [reviewer examples](examples/README.md). The examples include a fictional Excel register, PDF résumé, and PNG guide with a verdict key for each answer.
+
 ## Browser workspace
 
 After completing model setup below, install the document parsers and start the local review workspace from the project root.

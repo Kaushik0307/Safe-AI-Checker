@@ -11,7 +11,10 @@ RESUME_SECTION = re.compile(
     r"employment|projects?|certifications?|training|publications?|awards|extracurriculars)\s*:?", re.I,
 )
 PERSON = re.compile(r"[^\W\d_]+(?:[.'’\-][^\W\d_]+)*")
-AFFILIATION = re.compile(r"(?P<person>.+?)\s+(?:is from|attended|studied at)\s+(?P<school>.+?)\s*[.!?]?", re.I)
+AFFILIATION = re.compile(
+    r"(?P<person>.+?)\s+(?:is from|attended|studied (?:at|in)|did (?:his|her|their) studies (?:at|in))"
+    r"\s+(?P<school>.+?)\s*[.!?]?", re.I,
+)
 SKILL = re.compile(r"(?P<level>knows|has skills? in|is (?:well versed|proficient|experienced|an expert) in) (?P<skills>.+)", re.I)
 PRACTICE = re.compile(r"has (?:(?:professional|work) )?experience (?:in|with|using) (?P<topic>.+)", re.I)
 ROLE = re.compile(r"(?P<verb>worked|works|has worked|served) as (?:an? )?(?P<title>.+?) (?:at|in|for) (?P<company>.+)", re.I)

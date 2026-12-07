@@ -33,6 +33,7 @@ HEADER_FIELD = re.compile(r"\b(?:id|name|description|item|product|status|price|q
 ROW_IDENTITY = re.compile(r"\b(?:id|identifier|name|device|product|item|sku|title|code)\b", re.I)
 ROW_QUALIFIER = re.compile(r"\b(?:condition|eligibility|exception|restriction|scope)\b", re.I)
 SCALAR = re.compile(r"(?P<value>-?\d+(?:\.\d+)?)\s*(?P<unit>[A-Za-z%µμ°]+)?")
+PRIORITY_CODE = re.compile(r"P\d+", re.I)
 TABLE_RULE = re.compile(r"[\s:|-]+")
 EXCEPTION = re.compile(
     r"^(?:except\b|exceptions?:|unless\b|however\b|this (?:rule|limit|policy) does not apply\b)",
@@ -90,10 +91,11 @@ class Passage:
 
     @property
     def table(self) -> tuple[tuple[str, str], ...]:
-        if self.context and (headers := _table_header(self.context[-1].text)):
-            cells = _table_cells(self.text)
+        spreadsheet = (self.section or "").startswith("Worksheet ")
+        if self.context and (headers := _table_header(self.context[-1].text, spreadsheet=spreadsheet)):
+            cells = _table_cells(self.text, spreadsheet=spreadsheet)
             if len(headers) == len(cells):
-                return tuple(zip(headers, cells, strict=True))
+                return tuple((header, cell) for header, cell in zip(headers, cells, strict=True) if header)
         return ()
 
     @property
@@ -152,17 +154,19 @@ def _source_passages(text: str, offset: int = 0):
     yield from fields(cursor, len(text))
 
 
-def _table_cells(text: str) -> list[str]:
-    if text.startswith("|") and text.endswith("|"):
+def _table_cells(text: str, *, spreadsheet: bool = False) -> list[str]:
+    # Worksheet rows can have real blank cells at either edge.
+    if not spreadsheet and text.startswith("|") and text.endswith("|"):
         text = text[1:-1]
     return [cell.strip() for cell in text.split("|")]
 
 
-def _table_header(text: str) -> list[str]:
-    cells = _table_cells(text)
-    if (len(cells) < 2 or len(cells) != len({cell.casefold() for cell in cells})
-            or not all(cell and len(cell) <= 80 and cell[0].isalpha() for cell in cells)
-            or not any(HEADER_FIELD.search(cell) for cell in cells)):
+def _table_header(text: str, *, spreadsheet: bool = False) -> list[str]:
+    cells = _table_cells(text, spreadsheet=spreadsheet)
+    labels = [cell for cell in cells if cell] if spreadsheet else cells
+    if (len(labels) < 2 or len(labels) != len({label.casefold() for label in labels})
+            or not all(label and len(label) <= 80 and label[0].isalpha() for label in labels)
+            or not any(HEADER_FIELD.search(label) for label in labels)):
         return []
     return cells
 
@@ -185,13 +189,14 @@ def split_reference(reference: str) -> list[Passage]:
     passages = []
     for start, end, headings in _sections(reference):
         section = " / ".join(heading.text for heading in headings) or None
+        spreadsheet = (section or "").startswith("Worksheet ")
         spans = list(_source_passages(reference[start:end], start))
         lead = None
         table_header = None
         width = 0
         previous_end = start
         for index, span in enumerate(spans):
-            cells = _table_cells(span.text) if "|" in span.text else []
+            cells = _table_cells(span.text, spreadsheet=spreadsheet) if "|" in span.text else []
             if table_header is not None and cells and TABLE_RULE.fullmatch(span.text):
                 continue
             if table_header is not None and len(cells) == width:
@@ -199,8 +204,9 @@ def split_reference(reference: str) -> list[Passage]:
                 previous_end = span.end
                 continue
             table_header = None
-            headers = _table_header(span.text) if cells else []
-            if headers and index + 1 < len(spans) and len(_table_cells(spans[index + 1].text)) == len(headers):
+            headers = _table_header(span.text, spreadsheet=spreadsheet) if cells else []
+            next_row = spans[index + 1].text if index + 1 < len(spans) else ""
+            if headers and len(_table_cells(next_row, spreadsheet=spreadsheet)) == len(headers):
                 table_header, width = span, len(headers)
                 previous_end = span.end
                 continue
@@ -464,6 +470,9 @@ def _record_value(record: tuple[tuple[str, str], ...], claim: str, key: str) -> 
             return "contradiction", f"The row records {value} in the {label} column."
         if value == stated[1] or (not re.search(r"\d", value) and value.casefold() == stated[1].casefold()):
             return "entailment", f"The row records {value} in the {label} column."
+        if label.casefold() in {"priority", "severity"} and all(PRIORITY_CODE.fullmatch(code) for code in (value, stated[1])):
+            verdict = "entailment" if value.casefold() == stated[1].casefold() else "contradiction"
+            return verdict, f"The row records {value} in the {label} column."
     return None
 
 

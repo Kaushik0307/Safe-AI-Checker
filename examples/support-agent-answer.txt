@@ -1,0 +1,3 @@
+The agent can issue refunds.
+Multiple agents cost three times as much as a single bounded agent.
+A bounded agent is useful when different requests need different evidence.

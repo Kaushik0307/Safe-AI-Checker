@@ -5,3 +5,4 @@ __pycache__/
 .document-deps/
 .vercel/
 dist/
+/output/

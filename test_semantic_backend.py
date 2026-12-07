@@ -44,10 +44,25 @@ def unavailable_models():
 
 
 class EngineTests(unittest.TestCase):
+    def test_worksheet_blank_edge_cells_keep_columns_and_offsets(self):
+        header = "| Issue ID | Severity | Root cause"
+        first = "| INC-104 | P2 |"
+        second = "| INC-108 | P0 | Release regression"
+        reference = "\n\n".join(("# Worksheet Register", header, first, second))
+        rows = split_reference(reference)
+        self.assertEqual([row.table for row in rows], [
+            (("Issue ID", "INC-104"), ("Severity", "P2"), ("Root cause", "")),
+            (("Issue ID", "INC-108"), ("Severity", "P0"), ("Root cause", "Release regression")),
+        ])
+        verdict, = SemanticEngine(ScriptedModels()).check(reference, "The severity for INC-108 is P1.")
+        self.assertEqual(verdict.verdict, "Contradicted")
+        passage = verdict.evidence[0].passage
+        self.assertEqual(reference[passage.start:passage.end], second)
+
     def test_table_values_are_scoped_to_the_named_record_and_column(self):
-        header = "Item | Quantity | Price | Location"
-        orbit = "Orbit scanner | 12 | 48 USD | North Warehouse"
-        nova = "Nova scanner | 9 | 55 USD | South Warehouse"
+        header = "Item | Quantity | Price | Location | Severity"
+        orbit = "Orbit scanner | 12 | 48 USD | North Warehouse | P2"
+        nova = "Nova scanner | 9 | 55 USD | South Warehouse | P1"
         reference = "# Worksheet Inventory\n\n" + "\n\n".join((header, orbit, nova))
 
         class TableModels(ScriptedModels):
@@ -61,6 +76,8 @@ class EngineTests(unittest.TestCase):
             ("The quantity of Orbit scanner is 12.", "Supported"),
             ("The quantity of Orbit scanner is 9.", "Contradicted"),
             ("Orbit scanner's price is 48 USD.", "Supported"),
+            ("The severity for Orbit scanner is p2.", "Supported"),
+            ("The severity for Orbit scanner is P1.", "Contradicted"),
             ("The Orbit scanner is in the South Warehouse.", "Insufficient evidence"),
         ):
             with self.subTest(claim=claim):
@@ -339,13 +356,17 @@ class APITests(unittest.TestCase):
         answer = (
             "1.Maya Sen is an ML/Ops engineer.\n"
             "2.Maya Sen is from Northbridge University Harbor\n"
-            "3.Maya Sen is from Northbridge University NL"
+            "3.Maya Sen is from Northbridge University NL\n"
+            "4.Maya Sen did her studies at Northbridge University Harbor.\n"
+            "5.Maya Sen did her studies in Northbridge University NL."
         )
         with TestClient(create_app(Checker(ScriptedModels))) as client:
             response = client.post("/api/check", json={"reference": reference, "answer": answer})
         self.assertEqual(response.status_code, 200, response.text)
         claims = response.json()["claims"]
-        self.assertEqual([item["verdict"] for item in claims], ["Insufficient evidence", "Contradicted", "Supported"])
+        self.assertEqual([item["verdict"] for item in claims], [
+            "Insufficient evidence", "Contradicted", "Supported", "Contradicted", "Supported",
+        ])
         for item in claims:
             span = item["claim"]
             self.assertEqual(answer[span["start"]:span["end"]], span["text"])
