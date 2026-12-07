@@ -23,6 +23,7 @@ MAX_CLAIMS = 24
 
 HEADING = re.compile(r"^[ \t]*(#{1,6})[ \t]+([^\n]+)$", re.MULTILINE)
 LIST_LINE = re.compile(r"(?m)^[ \t]*(?:[-*+•]|\d+[.)])[ \t]+")
+ORDERED_LINE = re.compile(r"(?m)^[ \t]*(?P<number>[1-9][0-9]{0,2})[.)](?:[ \t]+|(?=[A-Z]))")
 EXCEPTION = re.compile(
     r"^(?:except\b|unless\b|however\b|this (?:rule|limit|policy) does not apply\b)",
     re.I,
@@ -147,9 +148,22 @@ def split_reference(reference: str) -> list[Passage]:
     return passages
 
 
+def _answer_passages(answer: str):
+    markers = list(ORDERED_LINE.finditer(answer))
+    if len(markers) < 2 or any(int(marker["number"]) != index for index, marker in enumerate(markers, 1)):
+        yield from _located_passages(answer)
+        return
+
+    # A complete ordered list can omit spaces or periods at the ends of items.
+    yield from _located_passages(answer[:markers[0].start()])
+    ends = [marker.start() for marker in markers[1:]] + [len(answer)]
+    for marker, end in zip(markers, ends, strict=True):
+        yield from _located_passages(answer[marker.end():end], marker.end())
+
+
 def split_claims(answer: str) -> list[Span]:
     claims = []
-    for span in _located_passages(answer):
+    for span in _answer_passages(answer):
         marker = grounded.LIST_MARKER.match(span.text)
         cursor = marker.end() if marker else 0
         if cursor == len(span.text):

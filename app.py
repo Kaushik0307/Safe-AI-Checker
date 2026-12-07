@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from starlette.concurrency import run_in_threadpool
 
 from model_runtime import CpuModels, ModelSetupError
+from resume_grounding import check_resume_education
 from safeguards import SecurityHeaders, error, read_body, source_instruction_spans
 from semantic_grounding import MAX_CLAIMS, VERDICTS, ClaimResult, SemanticEngine, TextLimitError, check_baseline, split_claims
 from tabular_grounding import check_issue_register
@@ -50,7 +51,7 @@ class CheckInput(BaseModel):
 
 
 class CheckOutput(BaseModel):
-    mode: Literal["semantic", "baseline", "table"]
+    mode: Literal["semantic", "baseline", "table", "resume"]
     notice: str | None = None
     summary: dict[str, int]
     claims: list[ClaimResult]
@@ -103,14 +104,18 @@ class Checker:
     def check(self, payload: CheckInput) -> CheckOutput:
         engine = None
         notice = None
-        table_results = {}
+        extracted_results = {}
         if payload.mode != "baseline":
             spans = split_claims(payload.answer)
             if len(spans) > MAX_CLAIMS:
                 raise TextLimitError(f"Use at most {MAX_CLAIMS} answer claims.")
-            table_results = check_issue_register(payload.reference, payload.answer)
-            if table_results and len(table_results) == len(spans):
-                return self._output("table", list(table_results.values()))
+            extracted_results = check_issue_register(payload.reference, payload.answer)
+            extracted_mode = "table"
+            if not extracted_results:
+                extracted_results = check_resume_education(payload.reference, spans)
+                extracted_mode = "resume"
+            if extracted_results and len(extracted_results) == len(spans):
+                return self._output(extracted_mode, list(extracted_results.values()))
             try:
                 engine = self._semantic_engine()
             except ModelSetupError:
@@ -124,9 +129,9 @@ class Checker:
         else:
             mode = "semantic"
             claims = engine.check(payload.reference, payload.answer)
-        if table_results:
+        if extracted_results:
             # The exact-match fallback can keep multiple clauses in one span.
-            # Preserve the independent claims when a register resolved any of them.
+            # Preserve the independent claims when structured evidence resolved any of them.
             if engine is None:
                 results = {}
                 for span in spans:
@@ -136,7 +141,7 @@ class Checker:
                         results[span.start] = ClaimResult(span, item.verdict, item.explanation, item.evidence, item.candidates)
             else:
                 results = {claim.claim.start: claim for claim in claims}
-            results.update(table_results)
+            results.update(extracted_results)
             claims = [results[start] for start in sorted(results)]
         return self._output(mode, claims, notice)
 

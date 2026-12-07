@@ -44,10 +44,10 @@ def unavailable_models():
 
 class EngineTests(unittest.TestCase):
     def test_numbered_claims_drop_markers_and_keep_shared_subjects(self):
-        answer = "1. The ticket was opened and was resolved 30 minutes after it was raised.\n2. A receipt is required."
+        answer = "1.The ticket was opened and was resolved 30 minutes after it was raised\n2.A receipt is required."
         claims = split_claims(answer)
         self.assertEqual([claim.text for claim in claims], [
-            "The ticket was opened and was resolved 30 minutes after it was raised.",
+            "The ticket was opened and was resolved 30 minutes after it was raised",
             "A receipt is required.",
         ])
         for claim in claims:
@@ -105,6 +105,46 @@ class EngineTests(unittest.TestCase):
 
 
 class APITests(unittest.TestCase):
+    def test_resume_campus_claims_use_the_education_entry(self):
+        education = "Northbridge University NL September 2021 – July 2025"
+        reference = f"MAYA SEN RAO\nEducation\n{education}\nExperience\nProduct Associate"
+        answer = (
+            "1.Maya Sen is an ML/Ops engineer.\n"
+            "2.Maya Sen is from Northbridge University Harbor\n"
+            "3.Maya Sen is from Northbridge University NL"
+        )
+        with TestClient(create_app(Checker(ScriptedModels))) as client:
+            response = client.post("/api/check", json={"reference": reference, "answer": answer})
+        self.assertEqual(response.status_code, 200, response.text)
+        claims = response.json()["claims"]
+        self.assertEqual([item["verdict"] for item in claims], ["Insufficient evidence", "Contradicted", "Supported"])
+        for item in claims:
+            span = item["claim"]
+            self.assertEqual(answer[span["start"]:span["end"]], span["text"])
+        self.assertEqual(claims[0]["evidence"], [])
+        for item in claims[1:]:
+            line = item["evidence"][0]["passage"]
+            self.assertEqual(line["text"], education)
+            self.assertEqual(reference[line["start"]:line["end"]], education)
+
+    def test_resume_checker_abstains_when_the_education_scope_is_ambiguous(self):
+        header = "MAYA SEN RAO\nEducation\nNorthbridge University NL 2021 – 2025\n"
+        footer = "Experience\nProduct Associate"
+        cases = (
+            (header, "Maya Sen attended Northbridge University North Lake."),
+            (header, "Maya Sen attended Crestwood University."),
+            (header, "Tara Sen attended Northbridge University NL."),
+            (header + "Northbridge University Riverside 2025\n", "Maya Sen attended Northbridge University Harbor."),
+        )
+        with TestClient(create_app(Checker(unavailable_models))) as client:
+            for section, answer in cases:
+                with self.subTest(answer=answer):
+                    response = client.post("/api/check", json={"reference": section + footer, "answer": answer})
+                    self.assertEqual(response.status_code, 200, response.text)
+                    result = response.json()
+                    self.assertEqual(result["mode"], "resume")
+                    self.assertEqual(result["claims"][0]["verdict"], "Insufficient evidence")
+
     def test_gate_bounds_wait_and_recovers_after_saturation(self):
         import httpx
 
