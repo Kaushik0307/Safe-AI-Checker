@@ -139,7 +139,10 @@ function render(result) {
   const modes = { semantic: "Semantic review", baseline: "Exact match", table: "Register analysis", resume: "Résumé analysis" };
   byId("engine").textContent = modes[result.mode];
   message("notice", result.notice || "");
-  message("coverage", coverageText[result.grounding]);
+  const coverage = coverageText[result.grounding];
+  message("coverage", result.answer_verdict && coverage
+    ? "Overall verdict · " + result.answer_verdict + ". " + coverage
+    : coverage);
   const count = result.claims.length;
   statusLine.textContent = count + (count === 1 ? " claim reviewed" : " claims reviewed");
   metrics.replaceChildren();

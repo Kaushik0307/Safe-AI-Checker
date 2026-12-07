@@ -38,7 +38,7 @@
 </div></main>
 <dialog id="info"><div class="dialog-head"><h2>How it works</h2><button id="close" aria-label="Close explanation">×</button></div>
 <p>Groundcheck compares the answer with the document you supply. Generation logs or retrieval traces are needed to establish which sources were supplied to the AI.</p>
-<h3>Find relevant passages</h3><p>BM25 ranks passages by matching words. The pretrained MiniLM encoder ranks them by similarity in meaning. The engine combines both rankings.</p>
+<h3>Find relevant passages</h3><p>BM25 searches by keywords, and the pretrained MiniLM model ranks every eligible passage by meaning. Spreadsheet rows keep their column labels and worksheet context.</p>
 <h3>Check each claim</h3><p>A pretrained DeBERTa classifier compares each retrieved passage with the claim. The engine keeps nearby context when a sentence refers back to it and checks the parts of some compound claims against their own evidence. It also checks deadlines, units and conditions before assigning a verdict.</p>
 <h3>Calculate from issue registers</h3><p>For supported register layouts, the checker counts unique issues and compares response and closure timestamps. It shows the calculation and source rows used.</p>
 <h3>Inspect the evidence</h3><p>Use “Locate in source” to select the exact passage. Exact match mode uses the deterministic checker. Automatic mode uses it if the semantic models are unavailable.</p>

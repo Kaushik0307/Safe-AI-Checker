@@ -5,7 +5,7 @@ from zipfile import ZipFile
 
 from fastapi.testclient import TestClient
 
-from document_reader import MAX_UPLOAD_BYTES, extract_document
+from document_reader import MAX_UPLOAD_BYTES, _ocr_lines, extract_document
 from review_app import app
 
 
@@ -13,6 +13,32 @@ UPLOAD_HEADERS = {"Content-Type": "application/octet-stream"}
 
 
 class DocumentUploadTests(unittest.TestCase):
+    def test_ocr_keeps_neighboring_lines_together_and_separates_distant_blocks(self):
+        def box(y):
+            return [[0, y], [95, y], [95, y + 10], [0, y + 10]]
+
+        output = _ocr_lines([(box(0), "The Orion scanner reads shipping labels.", 0.99),
+                             (box(13), "It stores scan history locally.", 0.99),
+                             (box(44), "Service and repair", 0.99)])
+        self.assertEqual(output, "The Orion scanner reads shipping labels.\nIt stores scan history locally.\n\nService and repair")
+
+    @unittest.skipUnless(find_spec("openpyxl"), "spreadsheet parser dependencies required")
+    def test_excel_import_keeps_worksheet_boundaries_and_source_offsets(self):
+        from openpyxl import Workbook
+
+        workbook = Workbook()
+        for tab in (workbook.active, workbook.create_sheet("South")):
+            tab.append(["Item", "Quantity", "Status"])
+            tab.append(["Orion scanner", 12, "Ready"])
+        workbook.active.title = "North"
+        buffer = io.BytesIO()
+        workbook.save(buffer)
+        workbook.close()
+        result = extract_document(".xlsx", buffer.getvalue())
+        self.assertEqual([part.label for part in result.sources], ["Sheet North", "Sheet South"])
+        self.assertEqual([result.text[part.start:part.end].splitlines()[0] for part in result.sources],
+                         ["# Worksheet North", "# Worksheet South"])
+
     def test_imported_text_becomes_checkable_reference(self):
         policy = "A receipt is required for café returns."
         with TestClient(app) as client:

@@ -3,7 +3,7 @@
 import math
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Literal
 
@@ -27,6 +27,12 @@ HEADING = re.compile(r"^[ \t]*(#{1,6})[ \t]+([^\n]+)$", re.MULTILINE)
 LIST_LINE = re.compile(r"(?m)^[ \t]*(?:[-*+•]|\d+[.)])[ \t]+")
 ORDERED_LINE = re.compile(r"(?m)^[ \t]*(?P<number>[1-9][0-9]{0,2})(?:[.)](?:[ \t]+|(?=[A-Z]))|\.\.(?=[A-Z][a-z]))")
 SOURCE_FIELD = re.compile(r"(?m)^[ \t]*(?:[•*-][ \t]*)?[A-Za-z][A-Za-z /&()_-]{0,40}:[ \t]+(?=\S)")
+TABLE_ROW = re.compile(r"(?m)^[^\r\n]*[ \t]\|(?:[ \t][^\r\n]*|(?=\r?$))|^[ \t]*\|[^\r\n]+\|[ \t]*(?=\r?$)")
+HEADER_FIELD = re.compile(r"\b(?:id|name|description|item|product|status|price|quantity|location|type|date|time|severity|amount|total|unit)\b", re.I)
+ROW_IDENTITY = re.compile(r"\b(?:id|identifier|name|device|product|item|sku|title|code)\b", re.I)
+ROW_QUALIFIER = re.compile(r"\b(?:condition|eligibility|exception|restriction|scope)\b", re.I)
+SCALAR = re.compile(r"(?P<value>-?\d+(?:\.\d+)?)\s*(?P<unit>[A-Za-z%µμ°]+)?")
+TABLE_RULE = re.compile(r"[\s:|-]+")
 EXCEPTION = re.compile(
     r"^(?:except\b|exceptions?:|unless\b|however\b|this (?:rule|limit|policy) does not apply\b)",
     re.I,
@@ -82,7 +88,18 @@ class Passage:
     context: tuple[Span, ...] = ()
 
     @property
+    def table(self) -> tuple[tuple[str, str], ...]:
+        if self.context and (headers := _table_header(self.context[-1].text)):
+            cells = _table_cells(self.text)
+            if len(headers) == len(cells):
+                return tuple(zip(headers, cells, strict=True))
+        return ()
+
+    @property
     def premise(self) -> str:
+        if record := self.table:
+            fields = "\n".join(f"{label}: {value}" for label, value in record if value)
+            return "\n".join([*(span.text for span in self.context[:-1]), fields])
         return "\n".join([*(span.text for span in self.context), self.text])
 
 
@@ -116,10 +133,37 @@ def _located_passages(text: str, offset: int = 0):
 
 def _source_passages(text: str, offset: int = 0):
     cursor = 0
-    for field in SOURCE_FIELD.finditer(text):
-        yield from _located_passages(text[cursor:field.start()], offset + cursor)
-        cursor = field.start()
-    yield from _located_passages(text[cursor:], offset + cursor)
+
+    def fields(start, end):
+        next_start = start
+        for field in SOURCE_FIELD.finditer(text, start, end):
+            yield from _located_passages(text[next_start:field.start()], offset + next_start)
+            next_start = field.start()
+        yield from _located_passages(text[next_start:end], offset + next_start)
+
+    for row in TABLE_ROW.finditer(text):
+        yield from fields(cursor, row.start())
+        leading = len(row[0]) - len(row[0].lstrip())
+        body = row[0].strip()
+        start = offset + row.start() + leading
+        yield Span(body, start, start + len(body))
+        cursor = row.end()
+    yield from fields(cursor, len(text))
+
+
+def _table_cells(text: str) -> list[str]:
+    if text.startswith("|") and text.endswith("|"):
+        text = text[1:-1]
+    return [cell.strip() for cell in text.split("|")]
+
+
+def _table_header(text: str) -> list[str]:
+    cells = _table_cells(text)
+    if (len(cells) < 2 or len(cells) != len({cell.casefold() for cell in cells})
+            or not all(cell and len(cell) <= 80 and cell[0].isalpha() for cell in cells)
+            or not any(HEADER_FIELD.search(cell) for cell in cells)):
+        return []
+    return cells
 
 
 def _sections(reference: str):
@@ -142,8 +186,23 @@ def split_reference(reference: str) -> list[Passage]:
         section = " / ".join(heading.text for heading in headings) or None
         spans = list(_source_passages(reference[start:end], start))
         lead = None
+        table_header = None
+        width = 0
         previous_end = start
         for index, span in enumerate(spans):
+            cells = _table_cells(span.text) if "|" in span.text else []
+            if table_header is not None and cells and TABLE_RULE.fullmatch(span.text):
+                continue
+            if table_header is not None and len(cells) == width:
+                passages.append(Passage(f"p{span.start}", span.text, span.start, span.end, section, (*headings, table_header)))
+                previous_end = span.end
+                continue
+            table_header = None
+            headers = _table_header(span.text) if cells else []
+            if headers and index + 1 < len(spans) and len(_table_cells(spans[index + 1].text)) == len(headers):
+                table_header, width = span, len(headers)
+                previous_end = span.end
+                continue
             listed = bool(LIST_LINE.match(span.text))
             if not listed and "\n\n" in reference[previous_end:span.start].replace("\r\n", "\n"):
                 lead = None
@@ -223,6 +282,18 @@ def _compound_parts(claim: Span) -> tuple[Span, Span] | None:
     )
 
 
+def _with_answer_context(claim: Span, previous: Span | None, answer: str) -> Span:
+    if previous is None or re.search(r"\n[ \t\r]*\n", answer[previous.end:claim.start]):
+        return claim
+    continuation = re.match(r"it\s+", claim.text, re.I)
+    subject = SHARED_SUBJECT.match(previous.text)
+    if continuation and subject and not CONDITION.search(previous.text):
+        predicate = previous.text[subject.end():]
+        if not re.search(r"\b(?:a|an|the|another)\b|\b[A-Z]\w+", predicate):
+            return replace(claim, text=subject["subject"] + " " + claim.text[continuation.end():])
+    return claim
+
+
 def _combine_parts(claim: Span, parts: list[ClaimResult]) -> ClaimResult:
     evidence = {}
     candidates = {}
@@ -280,26 +351,6 @@ def _fuse(lexical: list[float], dense: list[float]) -> list[int]:
             if ranking[index] > 0:
                 scores[index] += 1 / (60 + rank)
     return sorted(scores, key=lambda index: (-scores[index], index))[:TOP_K]
-
-
-def _shortlist(lexical: list[list[float]], count: int) -> list[int]:
-    if count <= MAX_PASSAGES:
-        return list(range(count))
-    rankings = [sorted((index for index, score in enumerate(scores) if score > 0),
-                       key=lambda index: (-scores[index], index)) for scores in lexical]
-    chosen = {}
-    # Round-robin so that the first claim cannot use the entire dense budget.
-    for rank in range(min(MAX_PASSAGES, max(map(len, rankings), default=0))):
-        for ranking in rankings:
-            if rank < len(ranking):
-                chosen.setdefault(ranking[rank], None)
-                if len(chosen) == MAX_PASSAGES:
-                    return sorted(chosen)
-    for position in range(MAX_PASSAGES):
-        chosen.setdefault(position * count // MAX_PASSAGES, None)
-        if len(chosen) == MAX_PASSAGES:
-            break
-    return sorted(chosen)
 
 
 def _quantities(text: str) -> tuple[tuple[str, str], ...]:
@@ -385,7 +436,40 @@ def _omits_exception(passage: Passage, claim: str) -> bool:
     return False
 
 
+def _record_key(record: tuple[tuple[str, str], ...], claim: str) -> str | None:
+    names = [value for label, value in record if value and ROW_IDENTITY.search(label)] or [record[0][1]]
+    return next((name for name in names if name and re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", claim, re.I)), None)
+
+
+def _record_value(record: tuple[tuple[str, str], ...], claim: str, key: str) -> tuple[str, str] | None:
+    if any(value and (ROW_QUALIFIER.search(label) or CONDITION.search(value)) for label, value in record):
+        return None
+    for label, value in record:
+        if not value:
+            continue
+        field, entity = re.escape(label), re.escape(key)
+        stated = re.fullmatch(rf"(?:(?:the )?{field} (?:for|of) {entity}|{entity}['’]s {field}) is (.+?)\s*[.!?]?", claim, re.I)
+        if stated is None:
+            continue
+        document_number, claim_number = SCALAR.fullmatch(value), SCALAR.fullmatch(stated[1])
+        if document_number and claim_number and document_number["unit"] == claim_number["unit"]:
+            if Decimal(document_number["value"]) == Decimal(claim_number["value"]):
+                return "entailment", f"The row records {value} in the {label} column."
+            return "contradiction", f"The row records {value} in the {label} column."
+        if value == stated[1] or (not re.search(r"\d", value) and value.casefold() == stated[1].casefold()):
+            return "entailment", f"The row records {value} in the {label} column."
+    return None
+
+
 def _assess(passage: Passage, claim: str, cosine: float, lexical: float, scores) -> tuple[str, str]:
+    record = passage.table
+    key = None
+    if record:
+        key = _record_key(record, claim)
+        if key is None:
+            return "unrelated", "The row describes a different or unspecified record."
+        if comparison := _record_value(record, claim, key):
+            return comparison
     if _extends_deadline(passage, claim):
         return "contradiction", "The claim extends the policy deadline under the same stated conditions."
     if _changes_maximum_size(passage, claim):
@@ -409,7 +493,8 @@ def _assess(passage: Passage, claim: str, cosine: float, lexical: float, scores)
     label = max(scores, key=scores.get)
     if label == "contradiction" and scores[label] >= THRESHOLDS[label]:
         terms = set(_terms(claim))
-        if 2 * len(terms.intersection(_terms(passage.premise))) < len(terms):
+        overlap = terms.intersection(_terms(passage.premise))
+        if (key and not overlap.difference(_terms(key))) or 2 * len(overlap) < len(terms):
             return "unresolved", "The passage addresses only part of this claim."
     if label == "entailment":
         if _omits_exception(passage, claim):
@@ -446,10 +531,13 @@ class SemanticEngine:
         bm25 = BM25(premises)
         remaining_compounds = MAX_COMPOUND_CHECKS
         plan = []
+        previous = None
         for claim in claims:
-            parts = _compound_parts(claim)
+            query = _with_answer_context(claim, previous, answer)
+            previous = claim
+            parts = _compound_parts(query)
             if parts is None:
-                plan.append((claim,))
+                plan.append((query,))
             elif remaining_compounds:
                 plan.append(parts)
                 remaining_compounds -= 1
@@ -457,11 +545,6 @@ class SemanticEngine:
                 plan.append(())
         queries = [query for parts in plan for query in parts]
         lexical = [bm25.score(query.text) for query in queries]
-        if len(passages) > MAX_PASSAGES:
-            selected = _shortlist(lexical, len(passages))
-            passages = [passages[index] for index in selected]
-            premises = [premises[index] for index in selected]
-            lexical = [[scores[index] for index in selected] for scores in lexical]
         dense = self.models.similarities(premises, [query.text for query in queries])
         scored = iter(self._score(passages, premises, queries, dense, lexical))
         results = []
@@ -469,7 +552,7 @@ class SemanticEngine:
             if len(parts) == 2:
                 results.append(_combine_parts(claim, [next(scored), next(scored)]))
             elif parts:
-                results.append(next(scored))
+                results.append(replace(next(scored), claim=claim))
             else:
                 results.append(ClaimResult(claim, INSUFFICIENT, "This review reached its limit on compound checks."))
         return results

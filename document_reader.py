@@ -109,7 +109,14 @@ def _ocr_lines(results):
             lines[-1][2].append((left, text))
         else:
             lines.append((middle, height, [(left, text)]))
-    return "\n".join(" ".join(text for _, text in sorted(words)) for _, _, words in lines)
+    paragraphs = []
+    previous = None
+    for middle, height, words in lines:
+        if previous and middle - previous[0] > 1.8 * max(height, previous[1]):
+            paragraphs.append("")
+        paragraphs.append(" ".join(text for _, text in sorted(words)))
+        previous = (middle, height)
+    return "\n".join(paragraphs)
 
 
 def _read_image(image):
@@ -241,7 +248,8 @@ def _worksheets(data):
                     if extracted > MAX_EXTRACTED_CHARS:
                         raise DocumentError("A sheet exceeds the 80,000-character import limit. Upload a smaller section.")
                     lines.append(line)
-            yield f"Sheet {sheet.title}", "\n\n".join(lines)
+            label = " ".join(sheet.title.split())
+            yield f"Sheet {label}", "\n\n".join([f"# Worksheet {label}", *lines]) if lines else ""
     finally:
         workbook.close()
 

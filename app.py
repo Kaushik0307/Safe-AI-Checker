@@ -15,7 +15,7 @@ from model_runtime import CpuModels, ModelSetupError
 from review_access import ReviewAccess
 from resume_grounding import check_resume
 from safeguards import SecurityHeaders, error, read_body, source_instruction_spans
-from semantic_grounding import MAX_CLAIMS, VERDICTS, ClaimResult, SemanticEngine, TextLimitError, check_baseline, split_claims
+from semantic_grounding import MAX_CLAIMS, VERDICTS, ClaimResult, SemanticEngine, TextLimitError, Verdict, check_baseline, split_claims
 from tabular_grounding import check_issue_register
 from traffic import WorkGate, reserve
 
@@ -58,6 +58,7 @@ class CheckOutput(BaseModel):
     mode: Literal["semantic", "baseline", "table", "resume"]
     notice: str | None = None
     grounding: Literal["supported", "partial", "contradicted", "unverified"]
+    answer_verdict: Verdict
     summary: dict[str, int]
     claims: list[ClaimResult]
 
@@ -145,7 +146,7 @@ class Checker:
             mode = "semantic"
             claims = engine.check(payload.reference, payload.answer, extended=extended)
             if extended and len(payload.reference) > PUBLIC_REFERENCE_LIMIT:
-                notice = "Extended reviews search the reference by keywords, then rank selected passages by meaning."
+                notice = "Extended review ranked the reference passages by meaning and keywords. The model checked the most relevant passages for each claim."
         if extracted_results:
             # The exact-match fallback can keep multiple clauses in one span.
             # Preserve the independent claims when structured evidence resolved any of them.
@@ -176,8 +177,9 @@ class Checker:
             grounding = "partial"
         else:
             grounding = "unverified"
+        answer_verdict = {"supported": "Supported", "contradicted": "Contradicted"}.get(grounding, "Insufficient evidence")
         return CheckOutput(
-            mode=mode, notice=notice, grounding=grounding,
+            mode=mode, notice=notice, grounding=grounding, answer_verdict=answer_verdict,
             summary={verdict: counts[verdict] for verdict in VERDICTS},
             claims=claims,
         )

@@ -44,6 +44,52 @@ def unavailable_models():
 
 
 class EngineTests(unittest.TestCase):
+    def test_table_values_are_scoped_to_the_named_record_and_column(self):
+        header = "Item | Quantity | Price | Location"
+        orbit = "Orbit scanner | 12 | 48 USD | North Warehouse"
+        nova = "Nova scanner | 9 | 55 USD | South Warehouse"
+        reference = "# Worksheet Inventory\n\n" + "\n\n".join((header, orbit, nova))
+
+        class TableModels(ScriptedModels):
+            def infer(self, pairs):
+                return [{"entailment": 0.99 if "South Warehouse" in premise else 0.005,
+                         "contradiction": 0.005, "neutral": 0.005 if "South Warehouse" in premise else 0.99}
+                        for premise, _ in pairs]
+
+        engine = SemanticEngine(TableModels())
+        for claim, expected in (
+            ("The quantity of Orbit scanner is 12.", "Supported"),
+            ("The quantity of Orbit scanner is 9.", "Contradicted"),
+            ("Orbit scanner's price is 48 USD.", "Supported"),
+            ("The Orbit scanner is in the South Warehouse.", "Insufficient evidence"),
+        ):
+            with self.subTest(claim=claim):
+                result, = engine.check(reference, claim)
+                self.assertEqual(result.verdict, expected)
+                if result.evidence:
+                    passage = result.evidence[0].passage
+                    self.assertEqual(reference[passage.start:passage.end], orbit)
+                    self.assertEqual(passage.context[-1].text, header)
+        qualified = "Item | Price | Eligibility\n\nOrbit scanner | 48 USD | Members only"
+        result, = engine.check(qualified, "The price for Orbit scanner is 48 USD.")
+        self.assertEqual(result.verdict, "Insufficient evidence")
+
+    def test_answer_pronoun_keeps_the_displayed_claim_and_recovers_its_subject(self):
+        first = "The Orion scanner reads shipping labels."
+        second = "The Orion scanner stores scan history locally."
+
+        class ExactModels(ScriptedModels):
+            def infer(self, pairs):
+                return [{"entailment": 0.99 if premise == claim else 0.005,
+                         "contradiction": 0.005, "neutral": 0.005 if premise == claim else 0.99}
+                        for premise, claim in pairs]
+
+        linked = first + " It stores scan history locally."
+        checked = SemanticEngine(ExactModels()).check(first + "\n\n" + second, linked)
+        self.assertEqual([item.verdict for item in checked], ["Supported", "Supported"])
+        self.assertEqual(checked[1].claim.text, "It stores scan history locally.")
+        self.assertEqual(linked[checked[1].claim.start:checked[1].claim.end], checked[1].claim.text)
+
     def test_dependent_passages_preserve_offsets_and_do_not_cross_paragraphs(self):
         first = "The Orion scanner reads shipping labels."
         second = "It stores scan history locally."
@@ -165,7 +211,7 @@ class EngineTests(unittest.TestCase):
 
 
 class APITests(unittest.TestCase):
-    def test_extended_review_auth_and_evidence_beyond_the_shortlist(self):
+    def test_extended_review_auth_semantically_searches_every_passage(self):
         class BoundedModels(ScriptedModels):
             def similarities(self, passages, claims):
                 self.dense_passages = len(passages)
@@ -201,7 +247,18 @@ class APITests(unittest.TestCase):
         self.assertEqual(result["grounding"], "supported")
         passage = result["claims"][0]["evidence"][0]["passage"]
         self.assertEqual(reference[passage["start"]:passage["end"]], receipt)
-        self.assertLessEqual(model.dense_passages, 150)
+        self.assertEqual(model.dense_passages, 206)
+
+    def test_answer_verdict_is_insufficient_when_only_one_claim_is_supported(self):
+        reference = "A receipt is required for every return."
+        answer = "A receipt is required for every return. Restocking fees are waived for members."
+        with TestClient(create_app(Checker(ScriptedModels))) as client:
+            response = client.post("/api/check", json={"reference": reference, "answer": answer})
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result["grounding"], "partial")
+        self.assertEqual(result["answer_verdict"], "Insufficient evidence")
+        self.assertEqual([claim["verdict"] for claim in result["claims"]], ["Supported", "Insufficient evidence"])
 
     def test_resume_checks_facets_using_the_relevant_sections(self):
         reference = (

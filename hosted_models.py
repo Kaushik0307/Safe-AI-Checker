@@ -81,12 +81,16 @@ class HostedModels:
         import numpy as np
 
         texts = passages + claims
-        vectors = []
-        for start in range(0, len(texts), 4):
-            batch = self.embedding.tokenizer.encode_batch(texts[start:start + 4])
-            hidden, mask = self.embedding.run(batch)
+        encoded = self.embedding.tokenizer.encode_batch(texts)
+        ordered = sorted(range(len(encoded)), key=lambda index: len(encoded[index].ids))
+        vectors = [None] * len(encoded)
+        for start in range(0, len(ordered), 8):
+            indexes = ordered[start:start + 8]
+            hidden, mask = self.embedding.run([encoded[index] for index in indexes])
             pooled = (hidden * mask[:, :, None]).sum(axis=1) / mask.sum(axis=1)[:, None]
-            vectors.extend(pooled / np.maximum(np.linalg.norm(pooled, axis=1, keepdims=True), 1e-12))
+            normalized = pooled / np.maximum(np.linalg.norm(pooled, axis=1, keepdims=True), 1e-12)
+            for index, vector in zip(indexes, normalized, strict=True):
+                vectors[index] = vector
         embeddings = np.asarray(vectors)
         return (embeddings[len(passages):] @ embeddings[:len(passages)].T).tolist()
 
