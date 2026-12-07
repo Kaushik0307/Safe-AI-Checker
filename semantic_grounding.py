@@ -22,7 +22,6 @@ TOP_K = 5
 MAX_PASSAGES = 150
 MAX_EXTENDED_PASSAGES = 1_500
 MAX_CLAIMS = 24
-MAX_COMPOUND_CHECKS = 4
 
 HEADING = re.compile(r"^[ \t]*(#{1,6})[ \t]+([^\n]+)$", re.MULTILINE)
 LIST_LINE = re.compile(r"(?m)^[ \t]*(?:[-*+•]|\d+[.)])[ \t]+")
@@ -33,6 +32,15 @@ HEADER_FIELD = re.compile(r"\b(?:id|name|description|item|product|status|price|q
 ROW_IDENTITY = re.compile(r"\b(?:id|identifier|name|device|product|item|sku|title|code)\b", re.I)
 ROW_QUALIFIER = re.compile(r"\b(?:condition|eligibility|exception|restriction|scope)\b", re.I)
 SCALAR = re.compile(r"(?P<value>-?\d+(?:\.\d+)?)\s*(?P<unit>[A-Za-z%µμ°]+)?")
+MEASUREMENT = re.compile(
+    r"(?P<scope>(?:.+?\s+)?(?:weighs?|measures?|costs?|"
+    r"(?:weight|height|width|length|depth|capacity|price|count|total)\s+(?:is|was)))\s+"
+    + SCALAR.pattern, re.I,
+)
+NON_EXACT_MEASUREMENT = re.compile(
+    r"\b(?:approx(?:imately)?|around|about|roughly|typically|usually|estimated|may|can|could|might|must|"
+    r"should|would|will|up to|at least|at most|between)\b", re.I,
+)
 PRIORITY_CODE = re.compile(r"P\d+", re.I)
 TABLE_RULE = re.compile(r"[\s:|-]+")
 EXCEPTION = re.compile(
@@ -43,18 +51,27 @@ CONDITION = re.compile(r"\b(?:if|unless|except|when(?:ever)?|only|provided|until
 CONTINUATION = re.compile(r"^(?:it|they|this (?:device|service|process|rule|item|product|feature|period))\s+", re.I)
 SHARED_PREDICATE = (
     r"(?:is|are|was|were|has|have|had|requires?|uses?|includes?|contains?|supports?|records?|"
-    r"closes?|opens?|accepts?|generates?|exports?|scans?|reads?|stores?|weighs?)"
+    r"closes?|opens?|accepts?|generates?|exports?|scans?|reads?|stores?|holds?|weighs?|measures?|costs?|tracks?|"
+    r"charges?|pays?|sends?|issues?|refunds?|offers?|handles?|lists?|marks?|permits?)"
 )
-SHARED_SUBJECT = re.compile(rf"^(?P<subject>[\w'-]+(?:\s+[\w'-]+){{0,4}}?)\s+(?={SHARED_PREDICATE}\s)", re.I)
-SHARED_JOIN = re.compile(rf"(?:(?P<and_join>\s*,?\s+and\s+)|\s*,\s+)(?={SHARED_PREDICATE}\s+\S)", re.I)
+SHARED_MODAL = r"(?:can|may|must|should|will)"
+MODAL_BASE_FORM = re.compile(
+    r"^(?:be|have|require|use|include|contain|support|record|close|open|accept|generate|export|scan|read|"
+    r"store|hold|weigh|measure|cost|track|charge|pay|send|issue|refund|offer|handle|list|mark|permit)\s", re.I,
+)
+SHARED_SUBJECT = re.compile(
+    rf"^(?P<subject>[\w'-]+(?:\s+[\w'-]+){{0,4}}?)\s+"
+    rf"(?:(?P<modal>{SHARED_MODAL})\s+)?(?=(?:be|{SHARED_PREDICATE})\s)", re.I,
+)
+SHARED_JOIN = re.compile(rf"(?:(?P<and_join>\s*,?\s+and\s+)|\s*,\s+)(?=(?:be|{SHARED_PREDICATE})\s+\S)", re.I)
 AMBIGUOUS_SCOPE = re.compile(r"\b(?:not|never|no|or|neither|either|both|respectively)\b", re.I)
 FINITE_VERB = (
-    r"\b(?:is|are|was|were|can|may|must|will|shall|has|have|had|does|do|did|happened|"
+    rf"\b(?:{SHARED_PREDICATE}|{SHARED_MODAL}|shall|does|do|did|happened|"
     r"remains?|remained|works?|worked|uses?|used|builds?|built|leads?|led)\b"
 )
 CLAUSE_BREAK = re.compile(
     r"(?:\s*,?\s+(?:and|but)\s+|\s*[,;]\s+|\s+[-–—]\s+)"
-    r"(?=(?:[\w'-]+\s+){1,7}" + FINITE_VERB + r")",
+    r"(?!(?:and|but|or)\b)(?=(?:[\w'-]+\s+){1,7}" + FINITE_VERB + r")",
     re.I,
 )
 QUANTITY = re.compile(
@@ -120,6 +137,11 @@ class ClaimResult:
     explanation: str
     evidence: tuple[Candidate, ...] = ()
     candidates: tuple[Candidate, ...] = ()
+
+
+@dataclass(frozen=True)
+class CompoundResult(ClaimResult):
+    parts: tuple[ClaimResult, ...] = ()
 
 
 class TextLimitError(ValueError):
@@ -274,24 +296,47 @@ def split_claims(answer: str) -> list[Span]:
     return claims
 
 
-def _compound_parts(claim: Span) -> tuple[Span, ...] | None:
-    text = " ".join(claim.text.split())
+def _split_fact_spans(claim: Span, joins: list[re.Match[str]]) -> tuple[Span, ...]:
+    starts = [0, *(join.end() for join in joins)]
+    ends = [*(join.start() for join in joins), len(claim.text)]
+    spans = []
+    for start, end in zip(starts, ends, strict=True):
+        raw = claim.text[start:end]
+        display = raw.strip()
+        offset = claim.start + start + len(raw) - len(raw.lstrip())
+        spans.append(Span(display, offset, offset + len(display)))
+    return tuple(spans)
+
+
+def _compound_parts(claim: Span, query: Span) -> tuple[tuple[Span, Span], ...] | None:
+    text = claim.text
     if CONDITION.search(text) or AMBIGUOUS_SCOPE.search(text) or re.search(r'["“”]', text):
         return None
     subject = SHARED_SUBJECT.match(text)
-    joins = list(SHARED_JOIN.finditer(text))
-    if subject is None or not 1 <= len(joins) <= 2 or not joins[-1]["and_join"]:
+    resolved = SHARED_SUBJECT.match(query.text)
+    if subject is None or resolved is None:
+        return None
+    joins = list(SHARED_JOIN.finditer(text, subject.end()))
+    if not 1 <= len(joins) <= 2 or not joins[-1]["and_join"]:
         return None
     # Reuse the subject only for recognized predicates in a complete conjunction.
-    starts = [subject.end(), *(join.end() for join in joins)]
-    ends = [*(join.start() for join in joins), len(text)]
-    predicates = [text[start:end] for start, end in zip(starts, ends, strict=True)]
+    spans = _split_fact_spans(claim, joins)
+    predicates = [spans[0].text[subject.end():], *(span.text for span in spans[1:])]
     if any(len(predicate.split()) < 2 for predicate in predicates):
         return None  # A later object may belong to several coordinated verbs.
-    return tuple(
-        replace(claim, text=f"{subject['subject']} {predicate}{'.' if index < len(joins) else ''}")
-        for index, predicate in enumerate(predicates)
-    )
+    modal = resolved["modal"]
+    if modal and not all(MODAL_BASE_FORM.match(predicate) for predicate in predicates):
+        return None
+    shared_subject = " ".join(resolved["subject"].split())
+    if modal:
+        shared_subject += " " + modal
+    parts = []
+    for index, (span, predicate) in enumerate(zip(spans, predicates, strict=True)):
+        hypothesis = shared_subject + " " + " ".join(predicate.split())
+        if index < len(joins):
+            hypothesis += "."
+        parts.append((span, replace(span, text=hypothesis)))
+    return tuple(parts)
 
 
 def _with_answer_context(claim: Span, previous: Span | None, answer: str) -> Span:
@@ -306,7 +351,7 @@ def _with_answer_context(claim: Span, previous: Span | None, answer: str) -> Spa
     return claim
 
 
-def _combine_parts(claim: Span, parts: list[ClaimResult]) -> ClaimResult:
+def _combine_parts(claim: Span, parts: list[ClaimResult]) -> CompoundResult:
     evidence = {}
     candidates = {}
     for part in parts:
@@ -322,7 +367,7 @@ def _combine_parts(claim: Span, parts: list[ClaimResult]) -> ClaimResult:
         verdict, reason = INSUFFICIENT, "The source establishes only part of this claim."
     else:
         verdict, reason = INSUFFICIENT, "The source does not establish each part of this claim."
-    return ClaimResult(claim, verdict, reason, tuple(evidence.values()), tuple(candidates.values()))
+    return CompoundResult(claim, verdict, reason, tuple(evidence.values()), tuple(candidates.values()), tuple(parts))
 
 
 def _terms(text: str) -> list[str]:
@@ -476,6 +521,39 @@ def _record_value(record: tuple[tuple[str, str], ...], claim: str, key: str) -> 
     return None
 
 
+def _exact_measurement(text: str) -> re.Match[str] | None:
+    if CONDITION.search(text) or AMBIGUOUS_SCOPE.search(text) or NON_EXACT_MEASUREMENT.search(text):
+        return None
+    return MEASUREMENT.fullmatch(" ".join(text.rstrip(".").split()))
+
+
+def _direct_fact(passage: Passage, claim: str) -> tuple[str, str] | None:
+    if passage.context or claim.endswith("?"):
+        return None
+    requested = _exact_measurement(claim)
+    source = Span(passage.text, passage.start, passage.end)
+    parts = _compound_parts(source, source) or ()
+    if (not requested and not parts) or _omits_exception(passage, claim):
+        return None
+    compare = [passage.text, *(query.text for _, query in parts)]
+    labels = set()
+    for text in compare:
+        if parts and grounded._normalize(text) == grounded._normalize(claim):
+            labels.add("entailment")
+        stated = _exact_measurement(text) if requested else None
+        if (requested and stated and stated["scope"].casefold() == requested["scope"].casefold()
+                and stated["unit"] == requested["unit"]):
+            agrees = Decimal(stated["value"]) == Decimal(requested["value"])
+            labels.add("entailment" if agrees else "contradiction")
+    if labels == {"entailment"}:
+        return "entailment", ENTAILMENT_EXPLANATION
+    if labels == {"contradiction"}:
+        return "contradiction", "The source gives a different value for the same measurement."
+    if labels:
+        return "unresolved", "The passage reports different values for the same measurement."
+    return None
+
+
 def _assess_rules(passage: Passage, premise: str, claim: str, claim_quantities, cosine: float, lexical: float) -> tuple[str, str] | None:
     record = passage.table
     key = None
@@ -498,6 +576,8 @@ def _assess_rules(passage: Passage, premise: str, claim: str, claim_quantities, 
             return "unrelated", "The passage does not discuss shipping costs."
     if _roles_reversed(passage.text, claim):
         return "unresolved", "The claim switches payer and payee."
+    if decision := _direct_fact(passage, claim):
+        return decision
     if _quantities(premise) != claim_quantities:
         if not claim_quantities:
             return "unresolved", "The retrieved passage does not establish this claim on its own."
@@ -550,32 +630,23 @@ class SemanticEngine:
 
         premises = [passage.premise for passage in passages]
         bm25 = BM25(premises)
-        remaining_compounds = MAX_COMPOUND_CHECKS
         plan = []
         previous = None
         for claim in claims:
             query = _with_answer_context(claim, previous, answer)
             previous = claim
-            parts = _compound_parts(query)
-            if parts is None:
-                plan.append((query,))
-            elif remaining_compounds:
-                plan.append(parts)
-                remaining_compounds -= 1
-            else:
-                plan.append(())
-        queries = [query for parts in plan for query in parts]
+            plan.append(_compound_parts(claim, query) or ((claim, query),))
+        queries = [query for parts in plan for _, query in parts]
+        _check_limits(passages, queries, extended)
         lexical = [bm25.score(query.text) for query in queries]
         dense = self.models.similarities(premises, [query.text for query in queries])
         scored = iter(self._score(passages, premises, queries, dense, lexical))
         results = []
         for claim, parts in zip(claims, plan, strict=True):
             if len(parts) > 1:
-                results.append(_combine_parts(claim, [next(scored) for _ in parts]))
-            elif parts:
-                results.append(replace(next(scored), claim=claim))
+                results.append(_combine_parts(claim, [replace(next(scored), claim=span) for span, _ in parts]))
             else:
-                results.append(ClaimResult(claim, INSUFFICIENT, "This review reached its limit on compound checks."))
+                results.append(replace(next(scored), claim=claim))
         return results
 
     def _score(self, passages, premises, claims, dense, lexical_scores) -> list[ClaimResult]:

@@ -268,6 +268,41 @@ class EngineTests(unittest.TestCase):
 
 
 class APITests(unittest.TestCase):
+    def test_compound_answer_reports_each_fact_with_its_own_verdict(self):
+        source = "The lab scanner reads shipping labels and weighs 5 kg."
+        reference = source + "\n\nThe spare scanner weighs 9 kg."
+        first = "The lab scanner reads shipping labels"
+        cases = (
+            (reference, first + " and weighs 5.0 kg.", ("Supported", "Supported"), "Supported"),
+            (reference, first + " and weighs 9 kg.", ("Supported", "Contradicted"), "Contradicted"),
+            (reference, first + " and stores photos online.", ("Supported", "Insufficient evidence"), "Insufficient evidence"),
+            (reference, first + " and weighs 5 lb.", ("Supported", "Insufficient evidence"), "Insufficient evidence"),
+            ("If the scanner is active, " + source, "If the scanner is active, " + source, ("Supported",), "Supported"),
+            ("The lab scanner does not weigh 5 kg.", "The lab scanner does not weigh 9 kg.",
+             ("Insufficient evidence",), "Insufficient evidence"),
+        )
+        with TestClient(create_app(Checker(ScriptedModels))) as client:
+            for text, answer, expected, overall in cases:
+                with self.subTest(answer=answer):
+                    response = client.post("/api/check", json={"reference": text, "answer": answer})
+                    self.assertEqual(response.status_code, 200, response.text)
+                    review = response.json()
+                    self.assertEqual(review["answer_verdict"], overall)
+                    self.assertEqual(tuple(item["verdict"] for item in review["claims"]), expected)
+                    for item in review["claims"]:
+                        span = item["claim"]
+                        self.assertEqual(answer[span["start"]:span["end"]], span["text"])
+                        if item["verdict"] == "Insufficient evidence":
+                            self.assertEqual(item["evidence"], [])
+                        else:
+                            proof = item["evidence"][0]["passage"]
+                            self.assertEqual(text[proof["start"]:proof["end"]], proof["text"])
+                            self.assertIn(source, proof["text"])
+                    if len(expected) == 2:
+                        left, right = [item["claim"]["text"] for item in review["claims"]]
+                        self.assertEqual(left, first)
+                        self.assertEqual(left + " and " + right, answer)
+
     def test_extended_review_auth_semantically_searches_every_passage(self):
         class BoundedModels(ScriptedModels):
             def similarities(self, passages, claims):
@@ -365,12 +400,15 @@ class APITests(unittest.TestCase):
             "you worked as AI intern in Willow Lab and working as a product associate in River Systems."
         )
         cases = (
-            (reference, answer, ("Supported", "Supported")),
-            (reference, answer.replace("8.4", "8.9 CGPA"), ("Contradicted", "Supported")),
-            (reference, answer.replace("8.4", "8.9"), ("Contradicted", "Supported")),
-            (reference, answer.replace("Go ,JavaScript", "Go ,Ruby"), ("Insufficient evidence", "Supported")),
-            (reference, answer.replace("in River Systems", "in Willow Labs"), ("Supported", "Insufficient evidence")),
-            (reference.replace("2020 - 2024", "2020 - Present"), answer, ("Insufficient evidence", "Supported")),
+            (reference, answer, ("Supported",) * 4),
+            (reference, answer.replace("8.4", "8.9 CGPA"), ("Contradicted", "Supported", "Supported", "Supported")),
+            (reference, answer.replace("8.4", "8.9"), ("Contradicted", "Supported", "Supported", "Supported")),
+            (reference, answer.replace("Go ,JavaScript", "Go ,Ruby"),
+             ("Supported", "Insufficient evidence", "Supported", "Supported")),
+            (reference, answer.replace("in River Systems", "in Willow Labs"),
+             ("Supported", "Supported", "Supported", "Insufficient evidence")),
+            (reference.replace("2020 - 2024", "2020 - Present"), answer,
+             ("Insufficient evidence", "Supported", "Supported", "Supported")),
         )
         with TestClient(create_app(Checker(unavailable_models))) as client:
             for source, summary, expected in cases:
@@ -387,12 +425,12 @@ class APITests(unittest.TestCase):
                             span = evidence["passage"]
                             self.assertEqual(source[span["start"]:span["end"]], span["text"])
                     if all(verdict == "Supported" for verdict in expected):
-                        first, second = review["claims"]
-                        self.assertEqual([e["assessment"] for e in first["evidence"]], [
-                            "education evidence", "education evidence", "skills evidence",
-                        ])
-                        self.assertIn("Willow Labs", second["evidence"][0]["passage"]["text"])
-                        self.assertIn("River Systems", second["evidence"][1]["passage"]["text"])
+                        degree, skills, former, current = review["claims"]
+                        self.assertEqual([e["assessment"] for e in degree["evidence"]],
+                                         ["education evidence", "education evidence"])
+                        self.assertEqual(skills["evidence"][0]["assessment"], "skills evidence")
+                        self.assertIn("Willow Labs", former["evidence"][0]["passage"]["text"])
+                        self.assertIn("River Systems", current["evidence"][0]["passage"]["text"])
             multiple = reference + "\n\n" + reference.replace("JORDAN LEE", "TAYLOR KIM")
             response = client.post("/api/check", json={"reference": multiple, "answer": answer})
             self.assertEqual(response.status_code, 200, response.text)

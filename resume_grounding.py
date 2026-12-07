@@ -7,7 +7,7 @@ from decimal import Decimal
 
 from semantic_grounding import (
     AMBIGUOUS_SCOPE, CONDITION, CONTRADICTED, INSUFFICIENT, SUPPORTED,
-    Candidate, ClaimResult, Passage, Span, _combine_parts, _located_passages,
+    Candidate, ClaimResult, Passage, Span, _combine_parts, _located_passages, _split_fact_spans,
 )
 
 
@@ -60,8 +60,8 @@ GRADE_CLAIMS = (
 ONGOING_STUDY = re.compile(r"\b(?:expected|anticipated|pursuing|in progress|ongoing|candidate)\b", re.I)
 COMPLETED_STUDY = re.compile(r"\b(?:completed|graduated|awarded)\b", re.I)
 FACET_JOIN = re.compile(
-    r"\s*,?\s+and\s+(?=(?:knows?|has|have|earned|got|scored|(?:is |are )?working as|works? as|worked as|served as"
-    r"|(?:is|are|was|were) (?:an? )?[\w &()'-]+ graduate)\b)", re.I,
+    r"\s*,?\s+and\s+(?=(?:knows?|has|have|earned|got|scored|(?:(?:is|are)\s+)?working\s+as"
+    r"|(?:works?|worked|served)\s+as|(?:is|are|was|were)\s+(?:an?\s+)?[\w\s&()'-]+\s+graduate)\b)", re.I,
 )
 FIELD = re.compile(r"^(?:[•*-]\s*)?(?P<label>[\w &()/+\-]{1,55}):\s*(?P<content>.+)$")
 WORK_ACTION = re.compile(r"\b(?:worked|built|developed|implemented|used|automated|configured|deployed|designed|led|maintained|managed|delivered|integrated)\b", re.I)
@@ -342,8 +342,11 @@ def _resume_body(reference, claim, body, person, sections):
     # Keep negation, conditions, and quoted text scoped to the original claim.
     if not (CONDITION.search(body) or AMBIGUOUS_SCOPE.search(body) or re.search(r'["“”]', body)):
         parts = FACET_JOIN.split(body)
-        if 1 < len(parts) <= 4:
-            verified = [_resume_facet(reference, claim, part, person, sections)[0] for part in parts]
+        joins = list(FACET_JOIN.finditer(claim.text))
+        if 1 < len(parts) <= 4 and len(joins) + 1 == len(parts):
+            spans = _split_fact_spans(claim, joins)
+            verified = [_resume_facet(reference, span, part, person, sections)[0]
+                        for span, part in zip(spans, parts, strict=True)]
             if all(verified):
                 return _combine_parts(claim, verified), False
     return _resume_facet(reference, claim, body, person, sections)

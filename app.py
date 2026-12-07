@@ -16,7 +16,10 @@ from model_runtime import CpuModels, ModelSetupError
 from review_access import ReviewAccess
 from resume_grounding import check_resume
 from safeguards import SecurityHeaders, error, read_body, source_instruction_spans
-from semantic_grounding import MAX_CLAIMS, VERDICTS, ClaimResult, SemanticEngine, TextLimitError, Verdict, check_baseline, split_claims
+from semantic_grounding import (
+    MAX_CLAIMS, VERDICTS, ClaimResult, CompoundResult, SemanticEngine, TextLimitError,
+    Verdict, check_baseline, split_claims,
+)
 from tabular_grounding import check_issue_register
 from traffic import WorkGate, reserve
 
@@ -172,6 +175,9 @@ class Checker:
 
     @staticmethod
     def _output(mode, claims, notice=None):
+        claims = [part for claim in claims for part in (claim.parts if isinstance(claim, CompoundResult) else (claim,))]
+        if len(claims) > MAX_CLAIMS:
+            raise TextLimitError(f"Use at most {MAX_CLAIMS} answer claims.")
         counts = Counter(claim.verdict for claim in claims)
         if counts["Contradicted"]:
             grounding = "contradicted"
