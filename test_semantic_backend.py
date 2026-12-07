@@ -424,6 +424,38 @@ class APITests(unittest.TestCase):
             self.assertEqual(line["text"], education)
             self.assertEqual(reference[line["start"]:line["end"]], education)
 
+    def test_standalone_resume_grade_matches_the_degree_and_grading_measure(self):
+        degree_line = "B.Tech in Computer Science and Engineering, CGPA: 8.4"
+        education = degree_line + "\nB.Sc in Mathematics, CGPA: 9.0"
+        reference = "JORDAN LEE\nEducation\n" + education + "\nTechnical Skills\nPython\nExperience\nIntern"
+        cases = (
+            (reference, "you have a cgpa of 9 in BTech", "Contradicted", degree_line),
+            (reference, "You got 8.40 CGPA in Bachelor of Technology.", "Supported", degree_line),
+            (reference, "You have a B.Tech CGPA of 8.4.", "Supported", degree_line),
+            (reference, "You scored 9 CGPA in B.Sc.", "Supported", "B.Sc in Mathematics, CGPA: 9.0"),
+            (reference, "You have a GPA of 9 in BTech.", "Insufficient evidence", None),
+            (reference, "You have a CGPA of 9 in B.Eng.", "Insufficient evidence", None),
+            (reference.replace(education, education + "\nB.Tech in Engineering, CGPA: 9.0"),
+             "You have a CGPA of 9 in BTech.", "Insufficient evidence", None),
+        )
+        with TestClient(create_app(Checker(unavailable_models))) as client:
+            for source, answer, expected, excerpt in cases:
+                with self.subTest(answer=answer, expected=expected):
+                    response = client.post("/api/check", json={"reference": source, "answer": answer})
+                    self.assertEqual(response.status_code, 200, response.text)
+                    review = response.json()
+                    self.assertEqual(review["mode"], "resume")
+                    self.assertEqual(review["answer_verdict"], expected)
+                    claim, = review["claims"]
+                    self.assertEqual(claim["claim"]["text"], answer)
+                    if excerpt is None:
+                        self.assertEqual(claim["evidence"], [])
+                    else:
+                        evidence, = claim["evidence"]
+                        passage = evidence["passage"]
+                        self.assertEqual(passage["text"], excerpt)
+                        self.assertEqual(source[passage["start"]:passage["end"]], excerpt)
+
     def test_resume_checker_abstains_when_the_education_scope_is_ambiguous(self):
         header = "MAYA SEN RAO\nEducation\nNorthbridge University NL 2021 – 2025\n"
         footer = "Experience\nProduct Associate"

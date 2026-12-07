@@ -33,15 +33,34 @@ GRADUATE = re.compile(
     r"(?:is|are|was|were) (?:an? )?(?P<field>[\w][\w &()'-]*?) graduate"
     r"(?: with (?:(?P<before>CGPA|GPA)(?: of)? )?(?P<grade>\d+(?:\.\d+)?)(?: (?P<after>CGPA|GPA))?)?", re.I,
 )
+DEGREE_NAME = (
+    r"(?:B\.?\s*(?:Tech|Eng|Sc|E|S|A)\.?|Bachelor of (?:Technology|Engineering|Science|Arts)"
+    r"|Bachelor(?:[’']s degree)?)"
+)
+DEGREE_NAME_IN_LINE = re.compile(rf"\b{DEGREE_NAME}(?!\w)", re.I)
 DEGREE = re.compile(
-    r"\b(?:B\.?\s*(?:Tech|Eng|Sc|E|S|A)\.?|Bachelor(?:[’']s degree)?)\s+(?:in|of)\s+"
+    rf"\b{DEGREE_NAME}\s+(?:in|of)\s+"
     r"(?P<field>[^,;]+?)(?=\s*[,;]|\s+(?:CGPA|GPA)\b|$)", re.I,
 )
 GRADE = re.compile(r"\b(?P<metric>CGPA|GPA)\b\s*(?::\s*|of\s+)?(?P<value>\d+(?:\.\d+)?)\b", re.I)
+GRADE_CLAIMS = (
+    re.compile(
+        rf"(?:has|have|earned|got|scored) (?:an? )?(?P<metric>CGPA|GPA)(?: of)? "
+        rf"(?P<value>\d+(?:\.\d+)?) (?:in|for) (?:an? )?(?P<degree>{DEGREE_NAME})", re.I
+    ),
+    re.compile(
+        rf"(?:earned|got|scored) (?P<value>\d+(?:\.\d+)?) (?P<metric>CGPA|GPA) "
+        rf"(?:in|for) (?:an? )?(?P<degree>{DEGREE_NAME})", re.I
+    ),
+    re.compile(
+        rf"(?:has|have|earned|got|scored) (?:an? )?(?P<degree>{DEGREE_NAME}) "
+        r"(?P<metric>CGPA|GPA)(?: of)? (?P<value>\d+(?:\.\d+)?)", re.I
+    ),
+)
 ONGOING_STUDY = re.compile(r"\b(?:expected|anticipated|pursuing|in progress|ongoing|candidate)\b", re.I)
 COMPLETED_STUDY = re.compile(r"\b(?:completed|graduated|awarded)\b", re.I)
 FACET_JOIN = re.compile(
-    r"\s*,?\s+and\s+(?=(?:knows?|has|have|(?:is |are )?working as|works? as|worked as|served as"
+    r"\s*,?\s+and\s+(?=(?:knows?|has|have|earned|got|scored|(?:is |are )?working as|works? as|worked as|served as"
     r"|(?:is|are|was|were) (?:an? )?[\w &()'-]+ graduate)\b)", re.I,
 )
 FIELD = re.compile(r"^(?:[•*-]\s*)?(?P<label>[\w &()/+\-]{1,55}):\s*(?P<content>.+)$")
@@ -208,6 +227,37 @@ def _degree(claim, match, person, section):
     return ClaimResult(claim, INSUFFICIENT, "Education does not establish the claimed degree and grade together.")
 
 
+def _degree_key(value: str) -> str:
+    key = re.sub(r"[.\s]", "", value.casefold())
+    return {
+        "bacheloroftechnology": "btech", "bachelorofengineering": "beng", "be": "beng",
+        "bachelorofscience": "bsc", "bachelorofarts": "ba",
+    }.get(key, key)
+
+
+def _degree_grade(claim, match, person, section):
+    degree = _degree_key(match["degree"])
+    metric = match["metric"].casefold()
+    entries = []
+    for line in section.lines:
+        credentials = list(DEGREE_NAME_IN_LINE.finditer(line.text))
+        if any(_degree_key(item[0]) == degree for item in credentials):
+            entries.append((line, credentials))
+    if len(entries) == 1:
+        line, credentials = entries[0]
+        if len(credentials) == 1 and not QUALIFIED.search(line.text):
+            credential, = credentials
+            grades = [grade for grade in GRADE.finditer(line.text, credential.end())
+                      if grade["metric"].casefold() == metric]
+            if len(grades) == 1:
+                grade, = grades
+                verdict = SUPPORTED if Decimal(grade["value"]) == Decimal(match["value"]) else CONTRADICTED
+                reason = f"The Education entry records a {grade['metric'].upper()} of {grade['value']} for this degree."
+                label = "education evidence" if verdict == SUPPORTED else "contradiction"
+                return _evidenced(claim, verdict, reason, person, section, [line], label)
+    return ClaimResult(claim, INSUFFICIENT, "Education does not identify one comparable grade for the stated degree.")
+
+
 def _skill_items(text: str) -> set[str]:
     return {value.casefold() for item in re.split(r"[,;/|]|\s+and\s+", text, flags=re.I)
             if (value := item.strip().rstrip("."))}
@@ -278,8 +328,13 @@ def _resume_facet(reference, claim, body, person, sections):
             return _work_record(reference, claim, match, person, sections["experience"]), match["topic"].islower()
         if match := ROLE.fullmatch(body):
             return _work_record(reference, claim, match, person, sections["experience"]), False
-    if "education" in sections and (match := GRADUATE.fullmatch(body)):
-        return _degree(claim, match, person, sections["education"]), False
+    if "education" in sections:
+        education = sections["education"]
+        if match := GRADUATE.fullmatch(body):
+            return _degree(claim, match, person, education), False
+        for pattern in GRADE_CLAIMS:
+            if match := pattern.fullmatch(body):
+                return _degree_grade(claim, match, person, education), False
     return None, False
 
 
