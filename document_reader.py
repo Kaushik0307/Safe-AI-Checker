@@ -1,10 +1,12 @@
 """Extract reviewable text from local reference documents."""
 
 import io
+import json
 import posixpath
 import re
-from contextlib import closing
-from dataclasses import dataclass
+import sys
+from contextlib import closing, redirect_stdout
+from dataclasses import asdict, dataclass
 from functools import lru_cache
 from html.parser import HTMLParser
 from zipfile import ZipFile
@@ -24,6 +26,10 @@ MAX_ARCHIVE_BYTES = 48 * 1024 * 1024
 
 class DocumentError(ValueError):
     """A document could not be imported within the supported limits."""
+
+
+class OCRRequired(Exception):
+    """Text extraction needs the image recognition worker."""
 
 
 @dataclass(frozen=True)
@@ -92,7 +98,12 @@ def _html(data):
 def _ocr_model():
     from rapidocr_onnxruntime import RapidOCR
 
-    return RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
+    # A short, wide image would otherwise be enlarged to the detector's minimum side.
+    return RapidOCR(
+        intra_op_num_threads=2, inter_op_num_threads=1,
+        det_limit_type="max", det_limit_side_len=1280, det_model_path=None,
+        rec_batch_num=2, rec_model_path=None,
+    )
 
 
 def _ocr_lines(results):
@@ -146,7 +157,7 @@ def _image_pages(data):
             yield f"Image {index + 1}" if count > 1 else "Image", _read_image(image)
 
 
-def _pdf_pages(data):
+def _pdf_pages(data, allow_ocr):
     import pypdfium2 as pdfium
 
     with pdfium.PdfDocument(data) as document:
@@ -160,6 +171,8 @@ def _pdf_pages(data):
                         raise DocumentError("A PDF page exceeds the extracted text limit.")
                     text = textpage.get_text_bounded()
                 if not any(character.isalpha() for character in text):
+                    if not allow_ocr:
+                        raise OCRRequired
                     scanned += 1
                     if scanned > MAX_OCR_PAGES:
                         raise DocumentError(f"Upload at most {MAX_OCR_PAGES} scanned PDF pages at a time.")
@@ -267,27 +280,29 @@ def _office(extension, data):
             yield from _worksheets(data)
 
 
-def _parts(extension, data):
+def _parts(extension, data, allow_ocr):
     if extension in TEXT:
         yield "Document", _decode(data)
     elif extension in HTML:
         yield "Document", _html(data)
     elif extension == ".pdf":
-        yield from _pdf_pages(data)
+        yield from _pdf_pages(data, allow_ocr)
     elif extension in IMAGES:
+        if not allow_ocr:
+            raise OCRRequired
         yield from _image_pages(data)
     else:
         yield from _office(extension, data)
 
 
-def extract_document(extension: str, data: bytes) -> ExtractedDocument:
+def extract_document(extension: str, data: bytes, *, allow_ocr: bool = True) -> ExtractedDocument:
     if extension not in FORMATS:
         raise DocumentError("Choose a PDF, Word, PowerPoint, Excel, text, HTML, or supported image file.")
     if not data:
         raise DocumentError("The file is empty.")
     segments, sources, warnings = [], [], []
     end = 0
-    for label, raw_text in _parts(extension, data):
+    for label, raw_text in _parts(extension, data, allow_ocr):
         text = raw_text.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "").strip()
         if not text:
             warnings.append(f"{label} yielded no readable text.")
@@ -301,3 +316,22 @@ def extract_document(extension: str, data: bytes) -> ExtractedDocument:
     if not segments:
         raise DocumentError("No readable text was found. Try a clearer scan or a text-based copy.")
     return ExtractedDocument("\n\n".join(segments), sources, warnings)
+
+
+def _worker(extension: str):
+    data = sys.stdin.buffer.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        payload = {"error": "The file exceeds the 12 MiB upload limit."}
+    else:
+        try:
+            with redirect_stdout(sys.stderr):
+                payload = asdict(extract_document(extension, data))
+        except DocumentError as error:
+            payload = {"error": str(error)}
+        except ImportError:
+            payload = {"missing_dependency": True}
+    sys.stdout.write(json.dumps(payload))
+
+
+if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--ocr-worker":
+    _worker(sys.argv[2])

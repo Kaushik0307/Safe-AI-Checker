@@ -1,18 +1,29 @@
 import io
 import unittest
 from importlib.util import find_spec
+from unittest.mock import patch
 from zipfile import ZipFile
 
 from fastapi.testclient import TestClient
 
-from document_reader import MAX_UPLOAD_BYTES, _ocr_lines, extract_document
-from review_app import app
+from document_reader import MAX_UPLOAD_BYTES, ExtractedDocument, OCRRequired, _ocr_lines, extract_document
+from review_app import _extract_reference, app
 
 
 UPLOAD_HEADERS = {"Content-Type": "application/octet-stream"}
 
 
 class DocumentUploadTests(unittest.TestCase):
+    def test_hosted_ocr_uses_a_worker_after_releasing_semantic_models(self):
+        result = ExtractedDocument("Scanned lines.", [], [])
+        with patch.dict("os.environ", {"GROUNDCHECK_MODEL_RUNTIME": "onnx"}), \
+                patch("review_app.extract_document", side_effect=OCRRequired), \
+                patch("review_app.checker.release_models") as release, \
+                patch("review_app._extract_with_ocr_worker", return_value=result) as worker:
+            self.assertIs(_extract_reference(".png", b"image"), result)
+        release.assert_called_once_with()
+        worker.assert_called_once_with(".png", b"image")
+
     def test_ocr_keeps_neighboring_lines_together_and_separates_distant_blocks(self):
         def box(y):
             return [[0, y], [95, y], [95, y + 10], [0, y + 10]]

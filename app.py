@@ -1,6 +1,7 @@
 """Local JSON API for the Policy Grounding Checker."""
 
 from collections import Counter
+import gc
 import os
 from time import perf_counter
 from typing import Literal
@@ -116,6 +117,12 @@ class Checker:
                 raise
             self.semantic_status = "ready"
         return self._engine
+
+    def release_models(self):
+        if self._engine is not None:
+            self._engine = None
+            self.semantic_status = "not_loaded"
+            gc.collect()
 
     def check(self, payload: CheckInput, *, extended: bool = False) -> CheckOutput:
         engine = None
