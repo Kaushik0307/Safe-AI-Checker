@@ -19,7 +19,9 @@ VERDICTS = (SUPPORTED, CONTRADICTED, INSUFFICIENT)
 THRESHOLDS = {"entailment": 0.88, "contradiction": 0.88}
 TOP_K = 5
 MAX_PASSAGES = 150
+MAX_EXTENDED_PASSAGES = 1_500
 MAX_CLAIMS = 24
+MAX_COMPOUND_CHECKS = 4
 
 HEADING = re.compile(r"^[ \t]*(#{1,6})[ \t]+([^\n]+)$", re.MULTILINE)
 LIST_LINE = re.compile(r"(?m)^[ \t]*(?:[-*+•]|\d+[.)])[ \t]+")
@@ -30,6 +32,14 @@ EXCEPTION = re.compile(
     re.I,
 )
 CONDITION = re.compile(r"\b(?:if|unless|except|when(?:ever)?|only|provided|until|where)\b", re.I)
+CONTINUATION = re.compile(r"^(?:it|they|this (?:device|service|process|rule|item|product|feature|period))\s+", re.I)
+SHARED_PREDICATE = (
+    r"(?:is|are|was|were|has|have|had|requires?|uses?|includes?|contains?|supports?|records?|"
+    r"closes?|opens?|accepts?|generates?|exports?|scans?|reads?|stores?|weighs?)"
+)
+SHARED_SUBJECT = re.compile(rf"^(?P<subject>[\w'-]+(?:\s+[\w'-]+){{0,4}}?)\s+(?={SHARED_PREDICATE}\s)", re.I)
+SHARED_JOIN = re.compile(rf"\s*,?\s+and\s+(?={SHARED_PREDICATE}\s+\S)", re.I)
+AMBIGUOUS_SCOPE = re.compile(r"\b(?:not|never|no|or|neither|either|both|respectively)\b", re.I)
 FINITE_VERB = (
     r"\b(?:is|are|was|were|can|may|must|will|shall|has|have|had|does|do|did|happened|"
     r"remains?|remained|works?|worked|uses?|used|builds?|built|leads?|led)\b"
@@ -143,6 +153,13 @@ def split_reference(reference: str) -> list[Passage]:
                 continue
             context = headings + ((lead,) if listed and lead is not None else ())
             body = grounded.LIST_MARKER.sub("", span.text, count=1)
+            if not listed and CONTINUATION.match(body) and index > 0:
+                antecedent = spans[index - 1]
+                gap = reference[antecedent.end:span.start].replace("\r\n", "\n")
+                if (not gap.strip() and not re.search(r"\n[ \t]*\n", gap) and len(antecedent.text) <= 300
+                        and not LIST_LINE.match(antecedent.text) and not CONTINUATION.match(antecedent.text)
+                        and not EXCEPTION.match(antecedent.text) and not antecedent.text.endswith(":")):
+                    context = (*context, antecedent)
             if EXCEPTION.match(body) and passages and passages[-1].section == section:
                 previous = passages[-1]
                 gap = reference[previous.end:span.start].replace("\r\n", "\n")
@@ -191,6 +208,40 @@ def split_claims(answer: str) -> list[Span]:
     return claims
 
 
+def _compound_parts(claim: Span) -> tuple[Span, Span] | None:
+    text = " ".join(claim.text.split())
+    if CONDITION.search(text) or AMBIGUOUS_SCOPE.search(text) or re.search(r'["“”]', text):
+        return None
+    subject = SHARED_SUBJECT.match(text)
+    joins = list(SHARED_JOIN.finditer(text))
+    if subject is None or len(joins) != 1:
+        return None
+    boundary = joins[0]
+    return (
+        Span(text[:boundary.start()].rstrip() + ".", claim.start, claim.end),
+        Span(subject["subject"] + " " + text[boundary.end():], claim.start, claim.end),
+    )
+
+
+def _combine_parts(claim: Span, parts: list[ClaimResult]) -> ClaimResult:
+    evidence = {}
+    candidates = {}
+    for part in parts:
+        for entry in part.evidence:
+            evidence.setdefault((entry.passage.id, entry.assessment), entry)
+        for entry in part.candidates:
+            candidates.setdefault((entry.passage.id, entry.assessment), entry)
+    if any(part.verdict == CONTRADICTED for part in parts):
+        verdict, reason = CONTRADICTED, "The cited evidence contradicts at least one part of this claim."
+    elif all(part.verdict == SUPPORTED for part in parts):
+        verdict, reason = SUPPORTED, "The cited evidence supports each part of this claim."
+    elif any(part.verdict == SUPPORTED for part in parts):
+        verdict, reason = INSUFFICIENT, "The source establishes only part of this claim."
+    else:
+        verdict, reason = INSUFFICIENT, "The source does not establish each part of this claim."
+    return ClaimResult(claim, verdict, reason, tuple(evidence.values()), tuple(candidates.values()))
+
+
 def _terms(text: str) -> list[str]:
     return [
         term for term in re.findall(r"\w+(?:\.\d+)?", text.lower())
@@ -229,6 +280,26 @@ def _fuse(lexical: list[float], dense: list[float]) -> list[int]:
             if ranking[index] > 0:
                 scores[index] += 1 / (60 + rank)
     return sorted(scores, key=lambda index: (-scores[index], index))[:TOP_K]
+
+
+def _shortlist(lexical: list[list[float]], count: int) -> list[int]:
+    if count <= MAX_PASSAGES:
+        return list(range(count))
+    rankings = [sorted((index for index, score in enumerate(scores) if score > 0),
+                       key=lambda index: (-scores[index], index)) for scores in lexical]
+    chosen = {}
+    # Round-robin so that the first claim cannot use the entire dense budget.
+    for rank in range(min(MAX_PASSAGES, max(map(len, rankings), default=0))):
+        for ranking in rankings:
+            if rank < len(ranking):
+                chosen.setdefault(ranking[rank], None)
+                if len(chosen) == MAX_PASSAGES:
+                    return sorted(chosen)
+    for position in range(MAX_PASSAGES):
+        chosen.setdefault(position * count // MAX_PASSAGES, None)
+        if len(chosen) == MAX_PASSAGES:
+            break
+    return sorted(chosen)
 
 
 def _quantities(text: str) -> tuple[tuple[str, str], ...]:
@@ -321,6 +392,8 @@ def _assess(passage: Passage, claim: str, cosine: float, lexical: float, scores)
         return "contradiction", "The claim changes the stated maximum size after converting both quantities to bits."
     if cosine < 0.32 and lexical == 0:
         return "unrelated", "The passage has weak retrieval relevance."
+    if CONTINUATION.match(passage.text) and not passage.context:
+        return "unresolved", "The passage refers back to a subject that could not be identified."
     if SHIPPING.search(claim) and COST.search(claim):
         if not SHIPPING.search(passage.premise) or not COST.search(passage.premise):
             return "unrelated", "The passage does not discuss shipping costs."
@@ -361,19 +434,50 @@ class SemanticEngine:
     def __init__(self, models: CpuModels):
         self.models = models
 
-    def check(self, reference: str, answer: str) -> list[ClaimResult]:
+    def check(self, reference: str, answer: str, *, extended: bool = False) -> list[ClaimResult]:
         passages, claims = split_reference(reference), split_claims(answer)
-        _check_limits(passages, claims)
+        _check_limits(passages, claims, extended)
+        if not claims:
+            return []
         if not passages:
             return [ClaimResult(claim, INSUFFICIENT, "The reference contains no policy passages.") for claim in claims]
 
         premises = [passage.premise for passage in passages]
         bm25 = BM25(premises)
-        dense = self.models.similarities(premises, [claim.text for claim in claims])
+        remaining_compounds = MAX_COMPOUND_CHECKS
+        plan = []
+        for claim in claims:
+            parts = _compound_parts(claim)
+            if parts is None:
+                plan.append((claim,))
+            elif remaining_compounds:
+                plan.append(parts)
+                remaining_compounds -= 1
+            else:
+                plan.append(())
+        queries = [query for parts in plan for query in parts]
+        lexical = [bm25.score(query.text) for query in queries]
+        if len(passages) > MAX_PASSAGES:
+            selected = _shortlist(lexical, len(passages))
+            passages = [passages[index] for index in selected]
+            premises = [premises[index] for index in selected]
+            lexical = [[scores[index] for index in selected] for scores in lexical]
+        dense = self.models.similarities(premises, [query.text for query in queries])
+        scored = iter(self._score(passages, premises, queries, dense, lexical))
+        results = []
+        for claim, parts in zip(claims, plan, strict=True):
+            if len(parts) == 2:
+                results.append(_combine_parts(claim, [next(scored), next(scored)]))
+            elif parts:
+                results.append(next(scored))
+            else:
+                results.append(ClaimResult(claim, INSUFFICIENT, "This review reached its limit on compound checks."))
+        return results
+
+    def _score(self, passages, premises, claims, dense, lexical_scores) -> list[ClaimResult]:
         rankings = []
         pairs = []
-        for claim, similarities in zip(claims, dense, strict=True):
-            lexical = bm25.score(claim.text)
+        for claim, similarities, lexical in zip(claims, dense, lexical_scores, strict=True):
             ranking = _fuse(lexical, similarities)
             rankings.append((ranking, lexical, similarities))
             pairs.extend((premises[index], claim.text) for index in ranking)
@@ -409,15 +513,16 @@ class SemanticEngine:
         return results
 
 
-def _check_limits(passages, claims):
-    if len(passages) > MAX_PASSAGES or len(claims) > MAX_CLAIMS:
-        raise TextLimitError(f"Use at most {MAX_PASSAGES} policy passages and {MAX_CLAIMS} answer claims.")
+def _check_limits(passages, claims, extended=False):
+    limit = MAX_EXTENDED_PASSAGES if extended else MAX_PASSAGES
+    if len(passages) > limit or len(claims) > MAX_CLAIMS:
+        raise TextLimitError(f"Use at most {limit:,} reference passages and {MAX_CLAIMS} answer claims.")
 
 
-def check_baseline(reference: str, answer: str) -> list[ClaimResult]:
+def check_baseline(reference: str, answer: str, *, extended: bool = False) -> list[ClaimResult]:
     passages = list(_located_passages(reference))
     claims = list(_located_passages(answer))
-    _check_limits(passages, claims)
+    _check_limits(passages, claims, extended)
     originals = {}
     for span in passages:
         originals.setdefault(span.text, span)

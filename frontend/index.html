@@ -19,29 +19,39 @@
 <div class="panel-title"><h2>Source texts</h2><button type="button" class="secondary" id="example"><span aria-hidden="true">↻</span> Load example</button></div>
 <div class="editors">
 <div class="field">
-<div class="field-head"><label for="reference">Reference policy</label><button type="button" class="secondary" id="upload">Upload document</button></div>
+<div class="field-head"><label for="reference">Reference document</label><button type="button" class="secondary" id="upload">Upload document</button></div>
 <input type="file" id="document" accept=".pdf,.docx,.pptx,.xlsx,.txt,.md,.csv,.tsv,.html,.htm,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff" aria-label="Choose a reference document" hidden>
 <p class="upload-status" id="upload-status" role="status">PDF, Word, PowerPoint, Excel, text, HTML or image · up to 12 MiB</p>
-<textarea id="reference" required spellcheck="false" placeholder="Upload a document or paste the policy text."></textarea><small id="ref-count"></small>
+<textarea id="reference" required spellcheck="false" placeholder="Upload a document or paste the reference text."></textarea><small id="ref-count"></small>
 </div>
 <div class="field"><label for="answer">AI answer</label><textarea id="answer" required spellcheck="false" placeholder="Paste the answer you want to check."></textarea><small id="answer-count"></small></div>
 </div>
 <div class="actions"><div><label for="mode">Check mode</label><select id="mode"><option value="auto">Automatic</option><option value="semantic">Semantic</option><option value="baseline">Exact match</option></select></div><div class="action-buttons"><button type="button" class="secondary" id="clear">Clear inputs</button><button class="primary" id="check">Check claims</button></div></div>
 <p class="error" role="alert" id="error" hidden></p>
 <div class="source-review" id="source-review" hidden><button type="button" class="locate" id="inspect-source">Locate flagged text</button></div>
+<div class="review-access"><button type="button" class="locate" id="access">Unlock extended review</button><span id="access-status" role="status"></span></div>
 <p class="privacy-note">Files and text are sent to the checker server for this review. Use sample or redacted documents in the public demo.</p>
 </form>
 <section class="results" aria-labelledby="review-title"><div class="result-title"><h2 id="review-title">Claim review</h2><span id="engine"></span></div>
-<div id="status" role="status"></div><div id="metrics" class="metrics" hidden></div><p class="notice" id="notice" hidden></p><div id="cards"></div>
+<div id="status" role="status"></div><div id="metrics" class="metrics" hidden></div><p class="coverage" id="coverage" hidden></p><p class="notice" id="notice" hidden></p><div id="cards"></div>
 </section>
 </div></main>
 <dialog id="info"><div class="dialog-head"><h2>How it works</h2><button id="close" aria-label="Close explanation">×</button></div>
-<p>Groundcheck evaluates an answer you supply against an uploaded document or pasted policy. The local workspace extracts readable text and uses it to find evidence.</p>
+<p>Groundcheck compares the answer with the document you supply. Generation logs or retrieval traces are needed to establish which sources were supplied to the AI.</p>
 <h3>Find relevant passages</h3><p>BM25 ranks passages by matching words. The pretrained MiniLM encoder ranks them by similarity in meaning. The engine combines both rankings.</p>
-<h3>Check each claim</h3><p>A pretrained DeBERTa classifier compares each retrieved passage with the claim. The engine checks deadlines, units and conditions before assigning a verdict. Conflicting or weak evidence can leave a claim unresolved.</p>
+<h3>Check each claim</h3><p>A pretrained DeBERTa classifier compares each retrieved passage with the claim. The engine keeps nearby context when a sentence refers back to it and checks the parts of some compound claims against their own evidence. It also checks deadlines, units and conditions before assigning a verdict.</p>
 <h3>Calculate from issue registers</h3><p>For supported register layouts, the checker counts unique issues and compares response and closure timestamps. It shows the calculation and source rows used.</p>
-<h3>Inspect the evidence</h3><p>Use “Locate in policy” to select the exact source text. Exact match mode uses the deterministic checker. Automatic mode uses it if the semantic models are unavailable.</p>
+<h3>Inspect the evidence</h3><p>Use “Locate in source” to select the exact passage. Exact match mode uses the deterministic checker. Automatic mode uses it if the semantic models are unavailable.</p>
 <h3>Review source instructions</h3><p>Checks pause when the source contains phrases that appear to direct the checker. Inspect the highlighted text and supply a relevant excerpt before retrying. This screen recognizes common phrases and can flag legitimate quotations.</p>
 <button type="button" class="secondary" id="safety-example">Try the source safety example</button>
+</dialog>
+<dialog id="access-dialog">
+<div class="dialog-head"><h2>Extended document review</h2><button type="button" id="close-access" aria-label="Close extended review">×</button></div>
+<p>Enter the owner’s access code to check up to 80,000 reference characters in this tab for 30 minutes.</p>
+<form method="dialog" id="access-form" autocomplete="off">
+<label for="access-code">Access code</label><input type="password" id="access-code" required maxlength="128" spellcheck="false" autocomplete="off">
+<p id="access-error" class="error" role="alert" hidden></p>
+<button id="unlock" type="submit" class="primary">Unlock</button>
+</form>
 </dialog>
 </body></html>

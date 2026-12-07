@@ -12,6 +12,9 @@ const uploadButton = byId("upload");
 const documentInput = byId("document");
 const uploadStatus = byId("upload-status");
 const formatHint = uploadStatus.textContent;
+const publicReferenceLimit = 12000;
+let referenceLimit = publicReferenceLimit;
+let sessionToken = "";
 let documentSources = [];
 let sourceFindings = [];
 let activeFinding = 0;
@@ -20,6 +23,12 @@ const definitions = new Map([
   ["Contradicted", ["contradicted", "×"]],
   ["Insufficient evidence", ["insufficient", "?"]]
 ]);
+const coverageText = {
+  supported: "The reference supports all reviewed claims.",
+  partial: "The reference supports part of the answer.",
+  contradicted: "The answer contains claims the reference contradicts.",
+  unverified: "The reference does not establish the answer.",
+};
 
 function element(tag, className, content) {
   const node = document.createElement(tag);
@@ -35,7 +44,7 @@ function message(id, value = "") {
 }
 
 function updateInputs() {
-  for (const [input, counter, limit] of [[reference, "ref-count", 12000], [answer, "answer-count", 4000]]) {
+  for (const [input, counter, limit] of [[reference, "ref-count", referenceLimit], [answer, "answer-count", 4000]]) {
     const length = Array.from(input.value).length;
     byId(counter).textContent = length.toLocaleString() + " / " + limit.toLocaleString();
     input.setCustomValidity(!input.value.trim() ? "Enter some text." :
@@ -56,6 +65,7 @@ function resetResults() {
   cards.append(empty);
   message("notice");
   message("error");
+  message("coverage");
   sourceFindings = [];
   activeFinding = 0;
   byId("source-review").hidden = true;
@@ -65,7 +75,7 @@ function busy(active, label = "Checking…") {
   form.setAttribute("aria-busy", String(active));
   reference.readOnly = answer.readOnly = active;
   mode.disabled = byId("example").disabled = byId("check").disabled = uploadButton.disabled = active;
-  byId("clear").disabled = byId("safety-example").disabled = active;
+  byId("clear").disabled = byId("safety-example").disabled = byId("access").disabled = active;
   byId("check").textContent = active ? label : "Check claims";
 }
 
@@ -87,11 +97,20 @@ async function request(path, options) {
       ? "The checker is busy. Try again in " + retryAfter + " seconds."
       : "";
     const error = new Error(busyMessage || payload?.detail?.message || "The request failed (" + response.status + "). Try again.");
+    error.code = payload?.detail?.code;
     if (payload?.detail?.code === "review_source_instructions") error.sourceFindings = payload.detail.spans;
     throw error;
   }
   if (!payload) throw new Error("The checker returned an unreadable response. Try again.");
   return payload;
+}
+
+function setExtendedSession(token = "", limit = publicReferenceLimit) {
+  sessionToken = token;
+  referenceLimit = limit;
+  byId("access").textContent = token ? "End extended session" : "Unlock extended review";
+  byId("access-status").textContent = token ? "Extended review unlocked" : "";
+  updateInputs();
 }
 
 function locateReference(span) {
@@ -106,7 +125,7 @@ function locateReference(span) {
 function evidenceBlock(span, label) {
   const box = element("div", "evidence");
   const head = element("div", "card-footer");
-  const locate = element("button", "locate", "Locate in policy");
+  const locate = element("button", "locate", "Locate in source");
   locate.type = "button";
   locate.addEventListener("click", () => locateReference(span));
   const source = documentSources.find(part => part.start <= span.start && part.end >= span.end);
@@ -120,6 +139,7 @@ function render(result) {
   const modes = { semantic: "Semantic review", baseline: "Exact match", table: "Register analysis", resume: "Résumé analysis" };
   byId("engine").textContent = modes[result.mode];
   message("notice", result.notice || "");
+  message("coverage", coverageText[result.grounding]);
   const count = result.claims.length;
   statusLine.textContent = count + (count === 1 ? " claim reviewed" : " claims reviewed");
   metrics.replaceChildren();
@@ -144,8 +164,8 @@ function render(result) {
       card.append(evidence);
     }
     for (const { passage, assessment } of item.evidence) {
-      for (const context of passage.context) evidence.append(evidenceBlock(context, "Policy context"));
-      const excerptLabels = { "register evidence": "Register excerpt", "education evidence": "Education excerpt", "skills evidence": "Skills excerpt", "work evidence": "Work experience excerpt" };
+      for (const context of passage.context) evidence.append(evidenceBlock(context, "Source context"));
+      const excerptLabels = { entailment: "Supporting excerpt", contradiction: "Contradicting excerpt", "register evidence": "Register excerpt", "education evidence": "Education excerpt", "skills evidence": "Skills excerpt", "work evidence": "Work experience excerpt" };
       evidence.append(evidenceBlock(passage, excerptLabels[assessment] || "Source excerpt"));
     }
     cards.append(card);
@@ -169,11 +189,12 @@ async function check(useExample = false) {
     statusLine.textContent = "Checking claims. The first semantic check can take a moment.";
     const result = await request("/api/check", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...(sessionToken && { Authorization: "Bearer " + sessionToken }) },
       body: JSON.stringify({ reference: reference.value, answer: answer.value, mode: mode.value })
     });
     render(result);
   } catch (error) {
+    if (error.code === "invalid_session") setExtendedSession();
     if (error.sourceFindings?.length) {
       sourceFindings = error.sourceFindings;
       byId("inspect-source").textContent = sourceFindings.length === 1 ? "Locate flagged text" : "Locate flagged text (1 of " + sourceFindings.length + ")";
@@ -210,9 +231,9 @@ async function importReference(file) {
     resetResults();
     const warning = result.warnings.join(" ");
     uploadStatus.textContent = "Imported " + file.name + (warning ? " · " + warning : "");
-    statusLine.textContent = Array.from(result.text).length > 12000
-      ? "Choose an excerpt of up to 12,000 characters to check."
-      : "Review the extracted policy, then check your answer.";
+    statusLine.textContent = Array.from(result.text).length > referenceLimit
+      ? "Unlock extended review or choose an excerpt of up to " + referenceLimit.toLocaleString() + " characters."
+      : "Review the extracted document, then check your answer.";
   } catch (error) {
     uploadStatus.textContent = previousLabel;
     message("error", error.message);
@@ -263,5 +284,37 @@ documentInput.addEventListener("change", () => {
   importReference(file);
 });
 byId("method").addEventListener("click", () => byId("info").showModal());
+byId("access").addEventListener("click", () => {
+  if (sessionToken) {
+    setExtendedSession();
+  } else {
+    message("access-error");
+    byId("access-dialog").showModal();
+  }
+});
+byId("close-access").addEventListener("click", () => byId("access-dialog").close());
+byId("access-dialog").addEventListener("close", () => { byId("access-code").value = ""; });
+byId("access-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const button = byId("unlock");
+  button.disabled = true;
+  message("access-error");
+  try {
+    const session = await request("/api/session", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: byId("access-code").value }),
+    });
+    if (byId("access-dialog").open) {
+      setExtendedSession(session.token, session.reference_limit);
+      byId("access-dialog").close();
+    }
+  } catch (error) {
+    message("access-error", error.message);
+  } finally {
+    byId("access-code").value = "";
+    button.disabled = false;
+  }
+});
 byId("close").addEventListener("click", () => byId("info").close());
 resetResults();

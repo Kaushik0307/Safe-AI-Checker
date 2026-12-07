@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from starlette.concurrency import run_in_threadpool
 
 from model_runtime import CpuModels, ModelSetupError
+from review_access import ReviewAccess
 from resume_grounding import check_resume
 from safeguards import SecurityHeaders, error, read_body, source_instruction_spans
 from semantic_grounding import MAX_CLAIMS, VERDICTS, ClaimResult, SemanticEngine, TextLimitError, check_baseline, split_claims
@@ -21,6 +22,9 @@ from traffic import WorkGate, reserve
 
 Mode = Literal["auto", "semantic", "baseline"]
 MAX_REQUEST_BYTES = 220 * 1024
+MAX_EXTENDED_REQUEST_BYTES = 1024 * 1024
+PUBLIC_REFERENCE_LIMIT = 12_000
+EXTENDED_REFERENCE_LIMIT = 80_000
 SETUP_MESSAGE = "Install requirements-semantic.txt, run setup_models.py, and restart the API."
 EXAMPLE = {
     "reference": (
@@ -38,7 +42,7 @@ EXAMPLE = {
 class CheckInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    reference: str = Field(min_length=1, max_length=12_000)
+    reference: str = Field(min_length=1, max_length=EXTENDED_REFERENCE_LIMIT)
     answer: str = Field(min_length=1, max_length=4_000)
     mode: Mode = "auto"
 
@@ -53,17 +57,25 @@ class CheckInput(BaseModel):
 class CheckOutput(BaseModel):
     mode: Literal["semantic", "baseline", "table", "resume"]
     notice: str | None = None
+    grounding: Literal["supported", "partial", "contradicted", "unverified"]
     summary: dict[str, int]
     claims: list[ClaimResult]
 
 
-async def _read_input(request: Request) -> CheckInput:
+class SessionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    code: str = Field(min_length=1, max_length=128)
+
+
+async def _read_input(request: Request, extended: bool) -> CheckInput:
+    body_limit = MAX_EXTENDED_REQUEST_BYTES if extended else MAX_REQUEST_BYTES
     body = await read_body(
-        request, media_type="application/json", max_bytes=MAX_REQUEST_BYTES,
-        too_large=error(413, "request_too_large", "The JSON request exceeds 220 KiB."),
+        request, media_type="application/json", max_bytes=body_limit,
+        too_large=error(413, "request_too_large", f"The JSON request exceeds {body_limit // 1024:,} KiB."),
     )
     try:
-        return CheckInput.model_validate_json(body)
+        data = CheckInput.model_validate_json(body)
     except ValidationError as validation_error:
         details = []
         for item in validation_error.errors(include_input=False, include_context=False, include_url=False):
@@ -76,6 +88,9 @@ async def _read_input(request: Request) -> CheckInput:
             else:
                 details.append("Send valid JSON with reference, answer, and an optional mode.")
         raise error(422, "invalid_input", " ".join(dict.fromkeys(details))) from None
+    if not extended and len(data.reference) > PUBLIC_REFERENCE_LIMIT:
+        raise error(403, "extended_review_required", "Unlock extended review to check more than 12,000 reference characters.")
+    return data
 
 
 class Checker:
@@ -101,7 +116,7 @@ class Checker:
             self.semantic_status = "ready"
         return self._engine
 
-    def check(self, payload: CheckInput) -> CheckOutput:
+    def check(self, payload: CheckInput, *, extended: bool = False) -> CheckOutput:
         engine = None
         notice = None
         extracted_results = {}
@@ -125,17 +140,19 @@ class Checker:
 
         if engine is None:
             mode = "baseline"
-            claims = check_baseline(payload.reference, payload.answer)
+            claims = check_baseline(payload.reference, payload.answer, extended=extended)
         else:
             mode = "semantic"
-            claims = engine.check(payload.reference, payload.answer)
+            claims = engine.check(payload.reference, payload.answer, extended=extended)
+            if extended and len(payload.reference) > PUBLIC_REFERENCE_LIMIT:
+                notice = "Extended reviews search the reference by keywords, then rank selected passages by meaning."
         if extracted_results:
             # The exact-match fallback can keep multiple clauses in one span.
             # Preserve the independent claims when structured evidence resolved any of them.
             if engine is None:
                 results = {}
                 for span in spans:
-                    matched = check_baseline(payload.reference, span.text)
+                    matched = check_baseline(payload.reference, span.text, extended=extended)
                     if matched:
                         item = matched[0]
                         results[span.start] = ClaimResult(span, item.verdict, item.explanation, item.evidence, item.candidates)
@@ -148,8 +165,19 @@ class Checker:
     @staticmethod
     def _output(mode, claims, notice=None):
         counts = Counter(claim.verdict for claim in claims)
+        if counts["Contradicted"]:
+            grounding = "contradicted"
+        elif claims and counts["Supported"] == len(claims):
+            grounding = "supported"
+        elif counts["Supported"] or any(
+            claim.evidence and all(entry.assessment == "entailment" for entry in claim.evidence)
+            for claim in claims
+        ):
+            grounding = "partial"
+        else:
+            grounding = "unverified"
         return CheckOutput(
-            mode=mode, notice=notice,
+            mode=mode, notice=notice, grounding=grounding,
             summary={verdict: counts[verdict] for verdict in VERDICTS},
             claims=claims,
         )
@@ -163,13 +191,15 @@ def create_app(checker: Checker | None = None, work: WorkGate | None = None) -> 
             CORSMiddleware,
             allow_origins=origins,
             allow_methods=["GET", "POST"],
-            allow_headers=["Content-Type"],
+            allow_headers=["Content-Type", "Authorization"],
             expose_headers=["Retry-After", "Server-Timing"],
         )
     api.add_middleware(SecurityHeaders)
     service = checker or Checker()
     work = work or WorkGate()
     input_capacity = anyio.CapacityLimiter(12)
+    session_capacity = anyio.CapacityLimiter(2)
+    access = ReviewAccess(os.getenv("GROUNDCHECK_LONG_REVIEW_CODE", ""))
     demo_results: dict[Mode, CheckOutput] = {}
 
     @api.get("/")
@@ -184,6 +214,23 @@ def create_app(checker: Checker | None = None, work: WorkGate | None = None) -> 
     async def example():
         return EXAMPLE
 
+    @api.post("/api/session")
+    async def create_session(request: Request):
+        if access.key is None:
+            raise error(503, "extended_review_unavailable", "Extended review is unavailable on this server.")
+        async with reserve(session_capacity):
+            body = await read_body(
+                request, media_type="application/json", max_bytes=1024,
+                too_large=error(413, "request_too_large", "The access request is too large."),
+            )
+        try:
+            credential = access.authenticate(SessionInput.model_validate_json(body).code)
+        except ValidationError:
+            credential = None
+        if credential is None:
+            raise error(401, "invalid_access_code", "The extended-review access code is invalid.")
+        return {"token": credential, "reference_limit": EXTENDED_REFERENCE_LIMIT}
+
     @api.post(
         "/api/check",
         response_model=CheckOutput,
@@ -195,8 +242,12 @@ def create_app(checker: Checker | None = None, work: WorkGate | None = None) -> 
         },
     )
     async def check(request: Request, response: Response):
+        authorization = request.headers.get("Authorization", "")
+        extended = access.authorized(authorization)
+        if authorization and not extended:
+            raise error(401, "invalid_session", "Your extended-review session is invalid or has expired.")
         async with reserve(input_capacity):
-            payload = await _read_input(request)
+            payload = await _read_input(request, extended)
         spans = source_instruction_spans(payload.reference)
         if spans:
             raise error(
@@ -215,7 +266,7 @@ def create_app(checker: Checker | None = None, work: WorkGate | None = None) -> 
                 return result
             started = perf_counter()
             try:
-                result = await run_in_threadpool(service.check, payload)
+                result = await run_in_threadpool(service.check, payload, extended=extended)
             except ModelSetupError:
                 raise error(503, "model_setup_required", SETUP_MESSAGE) from None
             except TextLimitError as limit_error:

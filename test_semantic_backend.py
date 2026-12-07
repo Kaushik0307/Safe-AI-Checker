@@ -1,3 +1,4 @@
+import os
 import unittest
 from unittest.mock import patch
 
@@ -43,6 +44,45 @@ def unavailable_models():
 
 
 class EngineTests(unittest.TestCase):
+    def test_dependent_passages_preserve_offsets_and_do_not_cross_paragraphs(self):
+        first = "The Orion scanner reads shipping labels."
+        second = "It stores scan history locally."
+        linked = split_reference(first + " " + second)
+        self.assertEqual([span.text for span in linked[1].context], [first])
+        self.assertEqual(linked[1].context[0].start, 0)
+        detached = split_reference(first + "\n \n" + second)
+        self.assertEqual(detached[1].context, ())
+
+    def test_compound_claim_requires_evidence_for_both_parts(self):
+        first = "The Orion scanner reads shipping labels."
+        second = "The Orion scanner stores scan history locally."
+        third = "The Orion scanner does not store scan history locally."
+        answer = "The Orion scanner reads shipping labels and stores scan history locally."
+
+        class ComponentModels(ScriptedModels):
+            def infer(self, pairs):
+                scores = []
+                for premise, claim in pairs:
+                    label = "entailment" if premise == claim else "neutral"
+                    if premise == third and claim == second:
+                        label = "contradiction"
+                    scores.append({name: 0.99 if name == label else 0.005
+                                   for name in ("entailment", "contradiction", "neutral")})
+                return scores
+
+        engine = SemanticEngine(ComponentModels())
+        for lines, verdict in (((first, second), "Supported"), ((first,), "Insufficient evidence"),
+                               ((first, third), "Contradicted"), ((first, second, third), "Insufficient evidence")):
+            with self.subTest(lines=lines):
+                reference = "\n\n".join(lines)
+                result, = engine.check(reference, answer)
+                self.assertEqual(result.verdict, verdict)
+                self.assertEqual(result.claim.text, answer)
+                self.assertEqual([item.passage.text for item in result.evidence], list(lines))
+                for item in result.evidence:
+                    passage = item.passage
+                    self.assertEqual(reference[passage.start:passage.end], passage.text)
+
     def test_labelled_document_fields_remain_separate_with_original_offsets(self):
         reference = "Cooling: passive airflow across\nthe enclosure\nPower: external mains only\nWeight: 5 kg"
         passages = split_reference(reference)
@@ -125,6 +165,44 @@ class EngineTests(unittest.TestCase):
 
 
 class APITests(unittest.TestCase):
+    def test_extended_review_auth_and_evidence_beyond_the_shortlist(self):
+        class BoundedModels(ScriptedModels):
+            def similarities(self, passages, claims):
+                self.dense_passages = len(passages)
+                return super().similarities(passages, claims)
+
+        code = "test-only-access-code-for-extended-reviews"
+        receipt = "A receipt is required for every return."
+        reference = "\n\n".join([
+            f"Unrelated operating instructions for door {index} describe daylight ventilation and fan operation."
+            for index in range(205)
+        ] + [receipt])
+        model = BoundedModels()
+        with patch.dict(os.environ, {"GROUNDCHECK_LONG_REVIEW_CODE": code}), TestClient(create_app(Checker(lambda: model))) as client:
+            payload = {"reference": reference, "answer": receipt}
+            anonymous = client.post("/api/check", json=payload)
+            refused = client.post("/api/session", json={"code": "wrong"})
+            session = client.post("/api/session", json={"code": code})
+            self.assertEqual(anonymous.status_code, 403)
+            self.assertEqual(refused.status_code, 401)
+            self.assertEqual(session.status_code, 200)
+            self.assertEqual(session.headers["Cache-Control"], "no-store")
+            token = session.json()["token"]
+            self.assertNotIn(code, session.text)
+            tampered = token[:-1] + ("0" if token[-1] != "0" else "1")
+            rejected = client.post("/api/check", json=payload, headers={"Authorization": "Bearer " + tampered})
+            accepted = client.post("/api/check", json=payload, headers={"Authorization": "Bearer " + token})
+            with patch("review_access.time", return_value=10**10):
+                expired = client.post("/api/check", json=payload, headers={"Authorization": "Bearer " + token})
+        self.assertEqual(rejected.status_code, 401)
+        self.assertEqual(expired.status_code, 401)
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+        result = accepted.json()
+        self.assertEqual(result["grounding"], "supported")
+        passage = result["claims"][0]["evidence"][0]["passage"]
+        self.assertEqual(reference[passage["start"]:passage["end"]], receipt)
+        self.assertLessEqual(model.dense_passages, 150)
+
     def test_resume_checks_facets_using_the_relevant_sections(self):
         reference = (
             "JORDAN LEE\nTechnical Skills\nLanguages: Go, C++,\nJavaScript/TypeScript, .NET\n"
@@ -325,6 +403,7 @@ class APITests(unittest.TestCase):
         self.assertEqual(len(loads), 1)
         payload = response.json()
         self.assertEqual(payload["mode"], "semantic")
+        self.assertEqual(payload["grounding"], "contradicted")
         self.assertEqual(payload["summary"], {"Supported": 1, "Contradicted": 1, "Insufficient evidence": 1})
         for claim in payload["claims"]:
             for candidate in claim["candidates"]:

@@ -55,6 +55,7 @@ textarea:focus { border-color: #6250c4; }
 .metric-icon { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 5px; color: var(--text); background: var(--wash); font-weight: 750; }
 .metric strong { font-size: 1.28rem; font-variant-numeric: tabular-nums; line-height: 1; }
 .metric-label { grid-column: 1 / -1; font-size: .82rem; font-weight: 650; color: var(--muted); }
+.coverage { margin: -4px 0 16px; padding: 11px 13px; border-left: 3px solid #7765c4; border-radius: 0 6px 6px 0; background: #eeebfa; font-size: .9rem; }
 .card { border-left: 4px solid var(--tone); }
 .evidence { background: #f6f7fb; border-color: #c0b7e7; }
 .evidence-list { margin-top: 12px; border-top: 1px solid var(--line); }
@@ -67,6 +68,8 @@ textarea:focus { border-color: #6250c4; }
 .action-buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; }
 .source-review { margin: 0 19px 12px; }
 .privacy-note { margin: 0 23px 16px; color: var(--muted); font-size: .82rem; line-height: 1.45; }
+.review-access { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; margin: 0 19px 8px; font-size: .82rem; color: var(--muted); }
+#access-form input { display: block; width: 100%; padding: 9px 10px; margin-bottom: 12px; border: 1px solid var(--line); border-radius: 7px; font: inherit; }
 @media (max-width: 800px) {
   .workspace { grid-template-columns: 1fr; }
   .hero { margin-block: 20px; min-height: 176px; }

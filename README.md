@@ -9,7 +9,9 @@ python -m pip install -r requirements-documents.txt
 python -m uvicorn review_app:app --host 127.0.0.1 --port 8001 --no-access-log
 ```
 
-Open [the local workspace](http://127.0.0.1:8001/review/). Choose **Load example** to run the three-claim example against the API. For your own review, supply a reference and answer, then choose **Check claims**. **Locate in policy** selects the exact evidence excerpt in the reference text.
+Open [the local workspace](http://127.0.0.1:8001/review/). Choose **Load example** to run the three-claim example against the API. For your own review, supply a reference and answer, then choose **Check claims**. **Locate in source** selects the exact evidence excerpt in the reference text.
+
+Groundcheck assesses whether the supplied document supports the supplied answer. Generation logs or retrieval traces are needed to establish which documents were supplied to the system that produced the answer.
 
 Choose **Upload document** to extract a reference from a PDF, DOCX, PPTX, XLSX, TXT, Markdown, CSV, TSV, HTML, PNG, JPEG, WebP, BMP, or TIFF file. The local parser fills the editable reference field. PDF pages without readable text and standalone images use OCR. OCR can misread small or blurry text, so review the extracted text before checking the answer. Evidence can show the original PDF page, slide, or worksheet while the extracted text is intact.
 
@@ -26,6 +28,12 @@ Open **How it works** and choose **Try the source safety example**. The checker 
 The public demo sends files and text to the configured API for in-memory processing. Use sample or redacted documents. API responses carry `Cache-Control: no-store`, and **Clear inputs** clears the source, answer, and review from the current page. The hosted page restricts scripts to its own origin and network requests to itself and the configured API origin.
 
 The API validates request types and limits both request size and time to receive a request. For spreadsheet imports, keep each workbook under 60 worksheets, each with up to 4,000 rows and 128 columns, and the extracted text under 80,000 characters. The extraction endpoint accepts a raw file body with the `application/octet-stream` content type.
+
+### Extended review access
+
+Public reviews can check 12,000 reference characters. For an extended review, choose **Unlock extended review** and enter the owner's access code. This enables up to 80,000 characters and 1,500 passages for 30 minutes. The browser holds the session in memory and clears it when the tab reloads or the session is ended. The public demo stays available without a code.
+
+Configure `GROUNDCHECK_LONG_REVIEW_CODE` on the backend as a randomly generated URL-safe secret of at least 24 characters. The owner can manage it under **Environment** in Render. Rotating it during a deploy invalidates existing sessions. Authenticated API clients can send the code as JSON to `POST /api/session`, then send the returned token as a bearer credential for `/api/check`. Extended reviews search all eligible passages by keyword before ranking up to 150 passages semantically, so a paraphrase with little keyword overlap can still be missed. Uploaded text remains request-scoped in either mode.
 
 ## Hosted deployment
 
@@ -95,9 +103,9 @@ The first setup downloads roughly 660 MB of model weights. Checks run locally on
 
 Open `http://127.0.0.1:8000/docs` to exercise the API. `GET /api/example` supplies a synthetic policy and three claims. `POST /api/check` accepts JSON with `reference`, `answer`, and optional `mode`. Use `auto` for semantic mode with a labeled fallback, `semantic` to require both models, or `baseline` for exact matching. `GET /healthz` reports the model load state.
 
-Each check returns the mode used, a verdict summary, and ordered claims with explanations, evidence, and ranked candidates. The semantic verdicts are **Supported**, **Contradicted**, and **Insufficient evidence**. The checker preserves separate labeled fields in the reference and checks whether a model-reported contradiction addresses the claim. Conflicting credible passages appear together in the evidence. Each passage and its context includes a half-open offset range into the original reference in Unicode code points. When using JavaScript, translate those ranges before selecting text in a textarea, which uses UTF-16 code units.
+Each check returns the mode used, an answer-level `grounding` status, verdict counts, and ordered claims with explanations, evidence, and ranked candidates. The semantic verdicts are **Supported**, **Contradicted**, and **Insufficient evidence**. The checker keeps separate labeled fields and can attach an antecedent from the same paragraph when a sentence refers back to its subject. For supported forms of compound statements, it checks each part independently and can cite different excerpts. Supporting one part alone leaves the claim unresolved. Conflicting credible passages appear together in the evidence. Each excerpt includes a half-open offset range into the original reference in Unicode code points. When using JavaScript, translate those ranges before selecting text in a textarea, which uses UTF-16 code units.
 
-The API accepts up to 12,000 reference characters and 4,000 answer characters, with at most 150 policy passages and 24 claims. It handles one check at a time per server process and returns a structured `503` if the checker is busy. Submitted text is used for the current check in memory.
+The API accepts up to 12,000 reference characters and 4,000 answer characters, with at most 150 passages, 24 claims, and up to four compound checks per request. It handles one check at a time per server process and returns a structured `503` if the checker is busy. Submitted text is used for the current check in memory.
 
 ## Semantic evaluation
 
