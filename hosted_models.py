@@ -100,6 +100,7 @@ class HostedModels:
         encodings = self.nli.tokenizer.encode_batch(pairs)
         results = [None] * len(encodings)
         valid = [i for i, item in enumerate(encodings) if len(item.ids) <= self.nli.limit]
+        valid.sort(key=lambda index: len(encodings[index].ids))
         for start in range(0, len(valid), 2):
             indexes = valid[start:start + 2]
             logits, _ = self.nli.run([encodings[index] for index in indexes])

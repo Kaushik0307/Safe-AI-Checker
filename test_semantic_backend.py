@@ -129,6 +129,46 @@ class EngineTests(unittest.TestCase):
                     passage = item.passage
                     self.assertEqual(reference[passage.start:passage.end], passage.text)
 
+    def test_three_part_summary_requires_evidence_for_every_part(self):
+        lines = (
+            "The Orion scanner reads shipping labels.",
+            "The Orion scanner stores scan history locally.",
+            "The Orion scanner exports audit logs as CSV.",
+        )
+        answer = "The Orion scanner reads shipping labels, stores scan history locally, and exports audit logs as CSV."
+
+        class ExactModels(ScriptedModels):
+            def infer(self, pairs):
+                return [{"entailment": 0.99 if premise == claim else 0.005,
+                         "contradiction": 0.005, "neutral": 0.005 if premise == claim else 0.99}
+                        for premise, claim in pairs]
+
+        engine = SemanticEngine(ExactModels())
+        for reference_lines, expected in ((lines, "Supported"), (lines[:2], "Insufficient evidence")):
+            with self.subTest(expected=expected):
+                reference = "\n\n".join(reference_lines)
+                result, = engine.check(reference, answer)
+                self.assertEqual(result.claim.text, answer)
+                self.assertEqual(result.verdict, expected)
+                self.assertEqual([item.passage.text for item in result.evidence], list(reference_lines))
+                for item in result.evidence:
+                    passage = item.passage
+                    self.assertEqual(reference[passage.start:passage.end], passage.text)
+
+    def test_inference_skips_rule_decisions_and_reuses_identical_pairs(self):
+        receipt = "A receipt is required for every return."
+        paraphrase = "Every return requires a receipt."
+        deadline = "Customers may return unopened items within 30 days."
+        reference = "\n\n".join((receipt, deadline, receipt))
+        answer = " ".join((paraphrase, paraphrase, receipt, "Customers may return unopened items within 60 days."))
+        models = ScriptedModels()
+        with patch.object(models, "infer", wraps=models.infer) as infer:
+            results = SemanticEngine(models).check(reference, answer)
+        infer.assert_called_once_with([(receipt, paraphrase)])
+        self.assertEqual([result.verdict for result in results], ["Supported", "Supported", "Supported", "Contradicted"])
+        self.assertEqual(len(results[0].candidates), 3)
+        self.assertEqual(results[3].evidence[0].passage.text, deadline)
+
     def test_labelled_document_fields_remain_separate_with_original_offsets(self):
         reference = "Cooling: passive airflow across\nthe enclosure\nPower: external mains only\nWeight: 5 kg"
         passages = split_reference(reference)

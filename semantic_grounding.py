@@ -17,6 +17,7 @@ CONTRADICTED: Verdict = "Contradicted"
 INSUFFICIENT: Verdict = "Insufficient evidence"
 VERDICTS = (SUPPORTED, CONTRADICTED, INSUFFICIENT)
 THRESHOLDS = {"entailment": 0.88, "contradiction": 0.88}
+ENTAILMENT_EXPLANATION = "The retrieved policy passage entails the claim."
 TOP_K = 5
 MAX_PASSAGES = 150
 MAX_EXTENDED_PASSAGES = 1_500
@@ -44,7 +45,7 @@ SHARED_PREDICATE = (
     r"closes?|opens?|accepts?|generates?|exports?|scans?|reads?|stores?|weighs?)"
 )
 SHARED_SUBJECT = re.compile(rf"^(?P<subject>[\w'-]+(?:\s+[\w'-]+){{0,4}}?)\s+(?={SHARED_PREDICATE}\s)", re.I)
-SHARED_JOIN = re.compile(rf"\s*,?\s+and\s+(?={SHARED_PREDICATE}\s+\S)", re.I)
+SHARED_JOIN = re.compile(rf"(?:(?P<and_join>\s*,?\s+and\s+)|\s*,\s+)(?={SHARED_PREDICATE}\s+\S)", re.I)
 AMBIGUOUS_SCOPE = re.compile(r"\b(?:not|never|no|or|neither|either|both|respectively)\b", re.I)
 FINITE_VERB = (
     r"\b(?:is|are|was|were|can|may|must|will|shall|has|have|had|does|do|did|happened|"
@@ -267,18 +268,23 @@ def split_claims(answer: str) -> list[Span]:
     return claims
 
 
-def _compound_parts(claim: Span) -> tuple[Span, Span] | None:
+def _compound_parts(claim: Span) -> tuple[Span, ...] | None:
     text = " ".join(claim.text.split())
     if CONDITION.search(text) or AMBIGUOUS_SCOPE.search(text) or re.search(r'["“”]', text):
         return None
     subject = SHARED_SUBJECT.match(text)
     joins = list(SHARED_JOIN.finditer(text))
-    if subject is None or len(joins) != 1:
+    if subject is None or not 1 <= len(joins) <= 2 or not joins[-1]["and_join"]:
         return None
-    boundary = joins[0]
-    return (
-        Span(text[:boundary.start()].rstrip() + ".", claim.start, claim.end),
-        Span(subject["subject"] + " " + text[boundary.end():], claim.start, claim.end),
+    # Reuse the subject only for recognized predicates in a complete conjunction.
+    starts = [subject.end(), *(join.end() for join in joins)]
+    ends = [*(join.start() for join in joins), len(text)]
+    predicates = [text[start:end] for start, end in zip(starts, ends, strict=True)]
+    if any(len(predicate.split()) < 2 for predicate in predicates):
+        return None  # A later object may belong to several coordinated verbs.
+    return tuple(
+        replace(claim, text=f"{subject['subject']} {predicate}{'.' if index < len(joins) else ''}")
+        for index, predicate in enumerate(predicates)
     )
 
 
@@ -461,7 +467,7 @@ def _record_value(record: tuple[tuple[str, str], ...], claim: str, key: str) -> 
     return None
 
 
-def _assess(passage: Passage, claim: str, cosine: float, lexical: float, scores) -> tuple[str, str]:
+def _assess_rules(passage: Passage, premise: str, claim: str, claim_quantities, cosine: float, lexical: float) -> tuple[str, str] | None:
     record = passage.table
     key = None
     if record:
@@ -479,21 +485,27 @@ def _assess(passage: Passage, claim: str, cosine: float, lexical: float, scores)
     if CONTINUATION.match(passage.text) and not passage.context:
         return "unresolved", "The passage refers back to a subject that could not be identified."
     if SHIPPING.search(claim) and COST.search(claim):
-        if not SHIPPING.search(passage.premise) or not COST.search(passage.premise):
+        if not SHIPPING.search(premise) or not COST.search(premise):
             return "unrelated", "The passage does not discuss shipping costs."
     if _roles_reversed(passage.text, claim):
         return "unresolved", "The claim switches payer and payee."
-    claim_quantities = _quantities(claim)
-    if _quantities(passage.premise) != claim_quantities:
+    if _quantities(premise) != claim_quantities:
         if not claim_quantities:
             return "unresolved", "The retrieved passage does not establish this claim on its own."
         return "unresolved", "Quantities differ or are missing, and equivalent scope could not be verified."
+    if premise == claim and not claim.endswith("?") and not _omits_exception(passage, claim):
+        return "entailment", ENTAILMENT_EXPLANATION
+    return None
+
+
+def _assess_inference(passage: Passage, premise: str, claim: str, scores) -> tuple[str, str]:
     if scores is None:
         return "unresolved", "The pair exceeds the inference token limit."
     label = max(scores, key=scores.get)
     if label == "contradiction" and scores[label] >= THRESHOLDS[label]:
+        key = _record_key(record, claim) if (record := passage.table) else None
         terms = set(_terms(claim))
-        overlap = terms.intersection(_terms(passage.premise))
+        overlap = terms.intersection(_terms(premise))
         if (key and not overlap.difference(_terms(key))) or 2 * len(overlap) < len(terms):
             return "unresolved", "The passage addresses only part of this claim."
     if label == "entailment":
@@ -502,13 +514,13 @@ def _assess(passage: Passage, claim: str, cosine: float, lexical: float, scores)
         # Specific policy qualifiers require explicit coverage.
         qualifiers = set(re.findall(
             r"\b(?:unopened|unused|sealed|eligible|only|unless|except|if|provided)\b",
-            passage.premise.lower(),
+            premise.lower(),
         ))
         if qualifiers.difference(re.findall(r"\w+", claim.lower())):
             return "unresolved", "The claim omits a policy qualifier."
     if label in THRESHOLDS and scores[label] >= THRESHOLDS[label]:
         reason = {
-            "entailment": "The retrieved policy passage entails the claim.",
+            "entailment": ENTAILMENT_EXPLANATION,
             "contradiction": "The retrieved policy passage contradicts the claim.",
         }
         return label, reason[label]
@@ -549,8 +561,8 @@ class SemanticEngine:
         scored = iter(self._score(passages, premises, queries, dense, lexical))
         results = []
         for claim, parts in zip(claims, plan, strict=True):
-            if len(parts) == 2:
-                results.append(_combine_parts(claim, [next(scored), next(scored)]))
+            if len(parts) > 1:
+                results.append(_combine_parts(claim, [next(scored) for _ in parts]))
             elif parts:
                 results.append(replace(next(scored), claim=claim))
             else:
@@ -559,22 +571,31 @@ class SemanticEngine:
 
     def _score(self, passages, premises, claims, dense, lexical_scores) -> list[ClaimResult]:
         rankings = []
-        pairs = []
+        pending = {}
         for claim, similarities, lexical in zip(claims, dense, lexical_scores, strict=True):
-            ranking = _fuse(lexical, similarities)
-            rankings.append((ranking, lexical, similarities))
-            pairs.extend((premises[index], claim.text) for index in ranking)
+            claim_quantities = _quantities(claim.text)
+            ranking = []
+            for index in _fuse(lexical, similarities):
+                pair = (premises[index], claim.text)
+                decision = _assess_rules(
+                    passages[index], *pair, claim_quantities, similarities[index], lexical[index],
+                )
+                ranking.append((index, decision))
+                if decision is None:
+                    pending[pair] = None
+            rankings.append(ranking)
 
-        scores = iter(self.models.infer(pairs))
+        scores = dict(zip(pending, self.models.infer(list(pending)), strict=True)) if pending else {}
         results = []
-        for claim, (ranking, lexical, similarities) in zip(claims, rankings, strict=True):
+        for claim, ranking in zip(claims, rankings, strict=True):
             candidates = []
             entailments = []
             contradictions = []
             reasons = []
-            for rank, index in enumerate(ranking, 1):
+            for rank, (index, decision) in enumerate(ranking, 1):
                 passage = passages[index]
-                label, reason = _assess(passage, claim.text, similarities[index], lexical[index], next(scores))
+                pair = (premises[index], claim.text)
+                label, reason = decision or _assess_inference(passage, *pair, scores[pair])
                 candidate = Candidate(passage, rank, label)
                 candidates.append(candidate)
                 if label == "entailment":
