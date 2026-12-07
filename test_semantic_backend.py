@@ -331,7 +331,9 @@ class APITests(unittest.TestCase):
             "3.Jordan is proficient in Helm.\n"
             "4..Jordan Lee has experience in monitoring and they worked as a Platform Intern at River Lab .\n"
             "5.Jordan Lee has experience in Terraform and they work as a Software Engineer at Willow Systems.\n"
-            "6.Jordan knows NET and C."
+            "6.Jordan knows NET and C.\n"
+            "7.Jordan is having knowledge of Go and JavaScript.\n"
+            "8.Jordan has knowledge of Python."
         )
         with TestClient(create_app(Checker(ScriptedModels))) as client:
             response = client.post("/api/check", json={"reference": reference, "answer": answer})
@@ -339,7 +341,7 @@ class APITests(unittest.TestCase):
         claims = response.json()["claims"]
         self.assertEqual([claim["verdict"] for claim in claims], [
             "Supported", "Insufficient evidence", "Supported", "Supported", "Supported",
-            "Insufficient evidence", "Insufficient evidence", "Insufficient evidence",
+            "Insufficient evidence", "Insufficient evidence", "Insufficient evidence", "Supported", "Insufficient evidence",
         ])
         for item in claims:
             span = item["claim"]

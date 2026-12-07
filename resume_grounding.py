@@ -15,7 +15,10 @@ AFFILIATION = re.compile(
     r"(?P<person>.+?)\s+(?:is from|attended|studied (?:at|in)|did (?:his|her|their) studies (?:at|in))"
     r"\s+(?P<school>.+?)\s*[.!?]?", re.I,
 )
-SKILL = re.compile(r"(?P<level>knows|has skills? in|is (?:well versed|proficient|experienced|an expert) in) (?P<skills>.+)", re.I)
+SKILL = re.compile(
+    r"(?:knows|has (?:skills? in|knowledge of)|is having knowledge of|"
+    r"(?P<proficiency>is (?:well versed|proficient|experienced|an expert) in)) (?P<skills>.+)", re.I,
+)
 PRACTICE = re.compile(r"has (?:(?:professional|work) )?experience (?:in|with|using) (?P<topic>.+)", re.I)
 ROLE = re.compile(r"(?P<verb>worked|works|has worked|served) as (?:an? )?(?P<title>.+?) (?:at|in|for) (?P<company>.+)", re.I)
 FIELD = re.compile(r"^(?:[•*-]\s*)?(?P<label>[\w &()/+\-]{1,55}):\s*(?P<content>.+)$")
@@ -126,7 +129,7 @@ def _skill_items(text: str) -> set[str]:
 def _skills(reference, claim, match, person, section):
     matches = {}
     required = _skill_items(match["skills"])
-    strong = match["level"].casefold().startswith("is ")
+    strong = match["proficiency"] is not None
     for row in _blocks(reference, section.lines, lambda text: FIELD.match(text) or text.startswith("•")):
         text = " ".join(row.text.split())
         field = FIELD.fullmatch(text)
