@@ -72,13 +72,21 @@ function busy(active, label = "Checking…") {
 async function request(path, options) {
   let response;
   try {
-    response = await fetch((window.GROUNDCHECK_API_ORIGIN || "") + path, options);
-  } catch {
+    response = await fetch((window.GROUNDCHECK_API_ORIGIN || "") + path, {
+      ...options,
+      signal: AbortSignal.timeout(90_000),
+    });
+  } catch (error) {
+    if (error.name === "TimeoutError") throw new Error("The checker took too long to respond. Try again shortly.");
     throw new Error("The checker could not be reached. Try again when the API is available.");
   }
   const payload = await response.json().catch(() => null);
   if (!response.ok) {
-    const error = new Error(payload?.detail?.message || "The request failed (" + response.status + "). Try again.");
+    const retryAfter = Number(response.headers.get("Retry-After"));
+    const busyMessage = response.status === 503 && retryAfter > 0
+      ? "The checker is busy. Try again in " + retryAfter + " seconds."
+      : "";
+    const error = new Error(busyMessage || payload?.detail?.message || "The request failed (" + response.status + "). Try again.");
     if (payload?.detail?.code === "review_source_instructions") error.sourceFindings = payload.detail.spans;
     throw error;
   }

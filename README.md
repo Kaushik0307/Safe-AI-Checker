@@ -36,6 +36,14 @@ The Render blueprint runs the API and document parsers with a smaller quantized 
 
 Free Render services can take about a minute to wake after inactivity. Public uploads go to the configured API for extraction and checking.
 
+### Traffic and data flow
+
+Vercel serves the static UI from its CDN. JavaScript and CSS URLs include a content hash and can be cached for a year. The runtime configuration is fetched fresh so deployments can point to the correct API. HTTPS requests reach the stateless Render service, which extracts the document or compares the claims. Each instance keeps one copy of its inference models in memory and caches only successful results for the built-in public example. Uploaded files, custom answers, and their results stay request-scoped. Every API response uses `Cache-Control: no-store`. The app has no stored reviews or user accounts and requires no database.
+
+Each API instance reads up to two concurrent document uploads and twelve concurrent check bodies. Document extraction and claim checking share a single processing slot. At most two jobs can wait for that slot, for up to two seconds. Saturated requests receive `503` and `Retry-After: 3`. The browser shows that retry interval. Check and import responses report queue and processing durations in `Server-Timing`. `/healthz` responds independently of the processing queue.
+
+The current Free Render deployment runs one instance and may sleep between requests. Under sustained load it can return busy responses. With a paid compute plan, Render can load-balance across additional replicas without changing the app. Size each replica for one loaded model runtime plus its largest OCR job. Benchmark with synthetic DOCX, XLSX, and scanned PDF uploads and long semantic checks. Track p95 queue and processing time, CPU, memory, and the share of `503` responses before deciding replica count. If lengthy OCR becomes common, move it to an isolated, time-limited worker with a bounded queue and short-lived job IDs. Add centralized rate limiting and authentication before accepting confidential documents from multiple tenants.
+
 ## CLI demo
 
 From the project root, run the demo with Python 3.10 or later. It uses only the standard library.

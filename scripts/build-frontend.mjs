@@ -1,4 +1,5 @@
-import { cp, readFile, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 
 const origin = new URL(process.env.GROUNDCHECK_API_ORIGIN || "http://127.0.0.1:8001");
 if (process.env.VERCEL && !process.env.GROUNDCHECK_API_ORIGIN) {
@@ -13,8 +14,16 @@ if (origin.protocol !== "https:" && (process.env.VERCEL || origin.origin !== "ht
 if (!/^[a-z0-9.:[\]-]+$/i.test(origin.host)) {
   throw new Error("GROUNDCHECK_API_ORIGIN must use a valid hostname or IP address.");
 }
-await cp("frontend", "dist", { recursive: true });
-const index = await readFile("frontend/index.html", "utf8");
+await mkdir("dist/assets", { recursive: true });
+let index = await readFile("frontend/index.html", "utf8");
+for (const [original, basename, extension] of [["style.css", "style", "css"], ["review.js", "review", "js"]]) {
+  const content = await readFile(`frontend/${original}`);
+  const hash = createHash("sha256").update(content).digest("hex").slice(0, 16);
+  const asset = `assets/${basename}.${hash}.${extension}`;
+  if (!index.includes(`"${original}"`)) throw new Error(`The frontend does not load ${original}.`);
+  index = index.replace(`"${original}"`, `"${asset}"`);
+  await writeFile(`dist/${asset}`, content);
+}
 const connectionPolicy = "connect-src 'self'";
 if (!index.includes(connectionPolicy + ";")) throw new Error("The frontend is missing its connection policy.");
 await writeFile("dist/index.html", index.replace(connectionPolicy + ";", `${connectionPolicy} ${origin.origin};`));

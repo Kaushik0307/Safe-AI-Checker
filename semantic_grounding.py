@@ -150,12 +150,15 @@ def split_reference(reference: str) -> list[Passage]:
 def split_claims(answer: str) -> list[Span]:
     claims = []
     for span in _located_passages(answer):
-        cursor = 0
+        marker = grounded.LIST_MARKER.match(span.text)
+        cursor = marker.end() if marker else 0
+        if cursor == len(span.text):
+            continue
         # Conditions and quotations can govern multiple clauses.
         if not CONDITION.search(span.text) and not re.search(r'["“”]', span.text):
-            for boundary in CLAUSE_BREAK.finditer(span.text):
+            for boundary in CLAUSE_BREAK.finditer(span.text, cursor):
                 left = span.text[cursor:boundary.start()].rstrip()
-                if re.search(FINITE_VERB, left, re.I):
+                if re.search(FINITE_VERB, left, re.I) and not re.match(FINITE_VERB, span.text[boundary.end():], re.I):
                     claims.append(Span(left, span.start + cursor, span.start + cursor + len(left)))
                     cursor = boundary.end()
         claims.append(Span(span.text[cursor:], span.start + cursor, span.end))

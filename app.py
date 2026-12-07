@@ -2,10 +2,11 @@
 
 from collections import Counter
 import os
+from time import perf_counter
 from typing import Literal
 
 import anyio
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from starlette.concurrency import run_in_threadpool
@@ -14,6 +15,7 @@ from model_runtime import CpuModels, ModelSetupError
 from safeguards import SecurityHeaders, error, read_body, source_instruction_spans
 from semantic_grounding import MAX_CLAIMS, VERDICTS, ClaimResult, SemanticEngine, TextLimitError, check_baseline, split_claims
 from tabular_grounding import check_issue_register
+from traffic import WorkGate, reserve
 
 
 Mode = Literal["auto", "semantic", "baseline"]
@@ -148,7 +150,7 @@ class Checker:
         )
 
 
-def create_app(checker: Checker | None = None) -> FastAPI:
+def create_app(checker: Checker | None = None, work: WorkGate | None = None) -> FastAPI:
     api = FastAPI(title="Policy Grounding Checker", version="1.0.0")
     origins = [origin.strip().rstrip("/") for origin in os.getenv("GROUNDCHECK_WEB_ORIGINS", "").split(",") if origin.strip()]
     if origins:
@@ -157,10 +159,13 @@ def create_app(checker: Checker | None = None) -> FastAPI:
             allow_origins=origins,
             allow_methods=["GET", "POST"],
             allow_headers=["Content-Type"],
+            expose_headers=["Retry-After", "Server-Timing"],
         )
     api.add_middleware(SecurityHeaders)
     service = checker or Checker()
-    capacity = anyio.CapacityLimiter(1)
+    work = work or WorkGate()
+    input_capacity = anyio.CapacityLimiter(12)
+    demo_results: dict[Mode, CheckOutput] = {}
 
     @api.get("/")
     async def index():
@@ -184,8 +189,9 @@ def create_app(checker: Checker | None = None) -> FastAPI:
             },
         },
     )
-    async def check(request: Request):
-        payload = await _read_input(request)
+    async def check(request: Request, response: Response):
+        async with reserve(input_capacity):
+            payload = await _read_input(request)
         spans = source_instruction_spans(payload.reference)
         if spans:
             raise error(
@@ -193,21 +199,29 @@ def create_app(checker: Checker | None = None) -> FastAPI:
                 "Review the highlighted source text before checking. It appears to tell the checker what verdict to give or which instructions to ignore.",
                 spans=spans,
             )
-        try:
-            capacity.acquire_nowait()
-        except anyio.WouldBlock:
-            raise error(503, "checker_busy", "A check is already running. Try again shortly.") from None
-        try:
-            return await run_in_threadpool(service.check, payload)
-        except ModelSetupError:
-            raise error(503, "model_setup_required", SETUP_MESSAGE) from None
-        except TextLimitError as limit_error:
-            raise error(422, "text_limit", str(limit_error)) from None
-        except Exception:
-            # Exception details may include policy or answer text.
-            raise error(500, "check_failed", "The checker could not complete this request.") from None
-        finally:
-            capacity.release()
+        public_demo = payload.reference == EXAMPLE["reference"] and payload.answer == EXAMPLE["answer"]
+        if public_demo and (result := demo_results.get(payload.mode)) is not None:
+            response.headers["Server-Timing"] = 'demo_cache;desc="hit"'
+            return result
+
+        async with work.slot() as queue_ms:
+            if public_demo and (result := demo_results.get(payload.mode)) is not None:
+                response.headers["Server-Timing"] = f'queue;dur={queue_ms:.1f}, demo_cache;desc="hit"'
+                return result
+            started = perf_counter()
+            try:
+                result = await run_in_threadpool(service.check, payload)
+            except ModelSetupError:
+                raise error(503, "model_setup_required", SETUP_MESSAGE) from None
+            except TextLimitError as limit_error:
+                raise error(422, "text_limit", str(limit_error)) from None
+            except Exception:
+                # Exception details may include policy or answer text.
+                raise error(500, "check_failed", "The checker could not complete this request.") from None
+            response.headers["Server-Timing"] = f"queue;dur={queue_ms:.1f}, check;dur={(perf_counter() - started) * 1000:.1f}"
+            if public_demo and result.notice is None:
+                demo_results[payload.mode] = result
+            return result
 
     return api
 
