@@ -1,3 +1,0 @@
-The root cause for INC-104 was an expired SSL certificate.
-The severity for INC-108 is P1.
-The resolution time for INC-104 is 30 minutes.
