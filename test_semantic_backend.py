@@ -43,6 +43,26 @@ def unavailable_models():
 
 
 class EngineTests(unittest.TestCase):
+    def test_labelled_document_fields_remain_separate_with_original_offsets(self):
+        reference = "Cooling: passive airflow across\nthe enclosure\nPower: external mains only\nWeight: 5 kg"
+        passages = split_reference(reference)
+        self.assertEqual([passage.text for passage in passages], [
+            "Cooling: passive airflow across\nthe enclosure", "Power: external mains only", "Weight: 5 kg",
+        ])
+        for passage in passages:
+            self.assertEqual(reference[passage.start:passage.end], passage.text)
+
+    def test_high_model_score_cannot_make_partial_overlap_a_contradiction(self):
+        class OverconfidentModels(ScriptedModels):
+            def infer(self, pairs):
+                return [{"contradiction": 0.99, "entailment": 0.005, "neutral": 0.005} for _ in pairs]
+
+        result, = SemanticEngine(OverconfidentModels()).check(
+            "The rack uses external cooling fans.", "The rack supports dual power supplies and redundant batteries.",
+        )
+        self.assertEqual(result.verdict, "Insufficient evidence")
+        self.assertEqual(result.evidence, ())
+
     def test_numbered_claims_drop_markers_and_keep_shared_subjects(self):
         answer = "1.The ticket was opened and was resolved 30 minutes after it was raised\n2.A receipt is required."
         claims = split_claims(answer)
@@ -105,6 +125,39 @@ class EngineTests(unittest.TestCase):
 
 
 class APITests(unittest.TestCase):
+    def test_resume_checks_facets_using_the_relevant_sections(self):
+        reference = (
+            "JORDAN LEE\nTechnical Skills\nLanguages: Go, C++,\nJavaScript/TypeScript, .NET\n"
+            "Tools: Linux, Podman\nAdvanced: Helm\nWork Experience\n"
+            "Willow Systems 2022 – 2024\nSoftware Engineer\n"
+            "• Developed telemetry for monitoring. Considered using Terraform.\n"
+            "River Labs 2024 – Present\nPlatform Intern\n• Maintained release pipelines."
+        )
+        answer = (
+            "1.Jordan knows Go , TypeScript and .NET .\n"
+            "2.Jordan is well versed in Podman.\n"
+            "3.Jordan is proficient in Helm.\n"
+            "4..Jordan Lee has experience in monitoring and they worked as a Platform Intern at River Lab .\n"
+            "5.Jordan Lee has experience in Terraform and they work as a Software Engineer at Willow Systems.\n"
+            "6.Jordan knows NET and C."
+        )
+        with TestClient(create_app(Checker(ScriptedModels))) as client:
+            response = client.post("/api/check", json={"reference": reference, "answer": answer})
+        self.assertEqual(response.status_code, 200, response.text)
+        claims = response.json()["claims"]
+        self.assertEqual([claim["verdict"] for claim in claims], [
+            "Supported", "Insufficient evidence", "Supported", "Supported", "Supported",
+            "Insufficient evidence", "Insufficient evidence", "Insufficient evidence",
+        ])
+        for item in claims:
+            span = item["claim"]
+            self.assertEqual(answer[span["start"]:span["end"]], span["text"])
+            for citation in item["evidence"]:
+                line = citation["passage"]
+                self.assertEqual(reference[line["start"]:line["end"]], line["text"])
+        self.assertEqual(claims[0]["evidence"][0]["assessment"], "skills evidence")
+        self.assertIn("River Labs", claims[4]["evidence"][0]["passage"]["text"])
+
     def test_resume_campus_claims_use_the_education_entry(self):
         education = "Northbridge University NL September 2021 – July 2025"
         reference = f"MAYA SEN RAO\nEducation\n{education}\nExperience\nProduct Associate"

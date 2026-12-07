@@ -17,7 +17,7 @@ Uploads are limited to 12 MiB and 80,000 extracted characters. PDF and PowerPoin
 
 Excel issue registers with identifier, description, response timestamp, and closure timestamp columns can also answer supported aggregate questions. The checker counts distinct records and measures response-to-closure elapsed time from comparable timestamps. It shows the header and representative evidence rows. A blank closure date does not by itself establish that an issue is still open.
 
-When an uploaded résumé has a recognizable name header and Education section, Groundcheck can verify claims about the listed university and flag a conflicting campus for the same university. If the source is silent about a job title or an affiliation is ambiguous, the checker can return Insufficient evidence.
+When a résumé has a recognizable candidate header and labeled sections, Groundcheck can check listed skills, documented work activities, and employer/title pairs against their source entries. It can also check a listed university and flag a conflicting campus for the same university. A listed skill can support familiarity. Claims of proficiency, unlisted roles, and ambiguous affiliations can require additional evidence.
 
 ### Safety and privacy
 
@@ -95,7 +95,7 @@ The first setup downloads roughly 660 MB of model weights. Checks run locally on
 
 Open `http://127.0.0.1:8000/docs` to exercise the API. `GET /api/example` supplies a synthetic policy and three claims. `POST /api/check` accepts JSON with `reference`, `answer`, and optional `mode`. Use `auto` for semantic mode with a labeled fallback, `semantic` to require both models, or `baseline` for exact matching. `GET /healthz` reports the model load state.
 
-Each check returns the mode used, a verdict summary, and ordered claims with explanations, evidence, and ranked candidates. The semantic verdicts are **Supported**, **Contradicted**, and **Insufficient evidence**. Conflicting credible passages appear together in the evidence. Each passage and its context includes a half-open offset range into the original reference in Unicode code points. When using JavaScript, translate those ranges before selecting text in a textarea, which uses UTF-16 code units.
+Each check returns the mode used, a verdict summary, and ordered claims with explanations, evidence, and ranked candidates. The semantic verdicts are **Supported**, **Contradicted**, and **Insufficient evidence**. The checker preserves separate labeled fields in the reference and checks whether a model-reported contradiction addresses the claim. Conflicting credible passages appear together in the evidence. Each passage and its context includes a half-open offset range into the original reference in Unicode code points. When using JavaScript, translate those ranges before selecting text in a textarea, which uses UTF-16 code units.
 
 The API accepts up to 12,000 reference characters and 4,000 answer characters, with at most 150 policy passages and 24 claims. It handles one check at a time per server process and returns a structured `503` if the checker is busy. Submitted text is used for the current check in memory.
 

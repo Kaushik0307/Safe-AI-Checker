@@ -23,13 +23,17 @@ MAX_CLAIMS = 24
 
 HEADING = re.compile(r"^[ \t]*(#{1,6})[ \t]+([^\n]+)$", re.MULTILINE)
 LIST_LINE = re.compile(r"(?m)^[ \t]*(?:[-*+•]|\d+[.)])[ \t]+")
-ORDERED_LINE = re.compile(r"(?m)^[ \t]*(?P<number>[1-9][0-9]{0,2})[.)](?:[ \t]+|(?=[A-Z]))")
+ORDERED_LINE = re.compile(r"(?m)^[ \t]*(?P<number>[1-9][0-9]{0,2})(?:[.)](?:[ \t]+|(?=[A-Z]))|\.\.(?=[A-Z][a-z]))")
+SOURCE_FIELD = re.compile(r"(?m)^[ \t]*(?:[•*-][ \t]*)?[A-Za-z][A-Za-z /&()_-]{0,40}:[ \t]+(?=\S)")
 EXCEPTION = re.compile(
-    r"^(?:except\b|unless\b|however\b|this (?:rule|limit|policy) does not apply\b)",
+    r"^(?:except\b|exceptions?:|unless\b|however\b|this (?:rule|limit|policy) does not apply\b)",
     re.I,
 )
 CONDITION = re.compile(r"\b(?:if|unless|except|when(?:ever)?|only|provided|until|where)\b", re.I)
-FINITE_VERB = r"\b(?:is|are|was|were|can|may|must|will|shall|has|have|had|does|do|did|happened|remains?|remained)\b"
+FINITE_VERB = (
+    r"\b(?:is|are|was|were|can|may|must|will|shall|has|have|had|does|do|did|happened|"
+    r"remains?|remained|works?|worked|uses?|used|builds?|built|leads?|led)\b"
+)
 CLAUSE_BREAK = re.compile(
     r"(?:\s*,?\s+(?:and|but)\s+|\s*[,;]\s+|\s+[-–—]\s+)"
     r"(?=(?:[\w'-]+\s+){1,7}" + FINITE_VERB + r")",
@@ -48,7 +52,7 @@ PAYMENT = re.compile(r"(.+?)\s+pays?\s+(.+?)(?:\s+for\s+(.+))?")
 SHIPPING = re.compile(r"\b(?:ship(?:s|ped|ping)?|postage|deliver(?:y|ies)|freight|mailing|sending back)\b", re.I)
 COST = re.compile(r"\b(?:free|fees?|costs?|charg(?:e|es|ed)|pay(?:s|ing)?|paid|covers?|covered)\b", re.I)
 STOPWORDS = frozenset("a an and are as at be by can for in is it may of on or the to was will with you your".split())
-EXCEPTION_CUES = frozenset("apply does except however never no not policy rule limit this unless".split())
+EXCEPTION_CUES = frozenset("apply does except exception exceptions however never no not policy rule limit this unless".split())
 
 
 @dataclass(frozen=True)
@@ -100,6 +104,14 @@ def _located_passages(text: str, offset: int = 0):
         yield Span(passage, offset + start, offset + cursor)
 
 
+def _source_passages(text: str, offset: int = 0):
+    cursor = 0
+    for field in SOURCE_FIELD.finditer(text):
+        yield from _located_passages(text[cursor:field.start()], offset + cursor)
+        cursor = field.start()
+    yield from _located_passages(text[cursor:], offset + cursor)
+
+
 def _sections(reference: str):
     cursor = 0
     headings: list[tuple[int, Span]] = []
@@ -118,7 +130,7 @@ def split_reference(reference: str) -> list[Passage]:
     passages = []
     for start, end, headings in _sections(reference):
         section = " / ".join(heading.text for heading in headings) or None
-        spans = list(_located_passages(reference[start:end], start))
+        spans = list(_source_passages(reference[start:end], start))
         lead = None
         previous_end = start
         for index, span in enumerate(spans):
@@ -289,7 +301,7 @@ def _roles_reversed(premise: str, claim: str) -> bool:
 
 
 def _omits_exception(passage: Passage, claim: str) -> bool:
-    spans = tuple(_located_passages(passage.text))
+    spans = tuple(_source_passages(passage.text))
     if len(spans) < 2:
         return False
     base_terms = set(_terms(spans[0].text))
@@ -314,11 +326,18 @@ def _assess(passage: Passage, claim: str, cosine: float, lexical: float, scores)
             return "unrelated", "The passage does not discuss shipping costs."
     if _roles_reversed(passage.text, claim):
         return "unresolved", "The claim switches payer and payee."
-    if _quantities(passage.premise) != _quantities(claim):
+    claim_quantities = _quantities(claim)
+    if _quantities(passage.premise) != claim_quantities:
+        if not claim_quantities:
+            return "unresolved", "The retrieved passage does not establish this claim on its own."
         return "unresolved", "Quantities differ or are missing, and equivalent scope could not be verified."
     if scores is None:
         return "unresolved", "The pair exceeds the inference token limit."
     label = max(scores, key=scores.get)
+    if label == "contradiction" and scores[label] >= THRESHOLDS[label]:
+        terms = set(_terms(claim))
+        if 2 * len(terms.intersection(_terms(passage.premise))) < len(terms):
+            return "unresolved", "The passage addresses only part of this claim."
     if label == "entailment":
         if _omits_exception(passage, claim):
             return "unresolved", "The claim omits a nearby policy exception."

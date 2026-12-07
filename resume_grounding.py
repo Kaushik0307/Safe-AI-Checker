@@ -1,22 +1,36 @@
-"""Resolve university affiliations from a résumé's education entries."""
+"""Check claims against the labelled sections of a single-candidate résumé."""
 
 import re
+from dataclasses import dataclass
 
-from semantic_grounding import CONTRADICTED, INSUFFICIENT, SUPPORTED, Candidate, ClaimResult, Passage, Span
+from semantic_grounding import CONTRADICTED, INSUFFICIENT, SUPPORTED, Candidate, ClaimResult, Passage, Span, _located_passages
 
 
-EDUCATION = re.compile(r"(?:#\s*)?education\s*:?", re.I)
 RESUME_SECTION = re.compile(
-    r"(?:#\s*)?(?:technical skills|skills|(?:work |professional )?experience|employment|"
-    r"projects?|certifications?|training|publications?|awards|extracurriculars)\s*:?", re.I,
+    r"(?:#{1,6}\s*)?(?P<title>education|(?:technical )?skills|(?:work |professional )?experience|"
+    r"employment|projects?|certifications?|training|publications?|awards|extracurriculars)\s*:?", re.I,
 )
 PERSON = re.compile(r"[^\W\d_]+(?:[.'’\-][^\W\d_]+)*")
 AFFILIATION = re.compile(r"(?P<person>.+?)\s+(?:is from|attended|studied at)\s+(?P<school>.+?)\s*[.!?]?", re.I)
+SKILL = re.compile(r"(?P<level>knows|has skills? in|is (?:well versed|proficient|experienced|an expert) in) (?P<skills>.+)", re.I)
+PRACTICE = re.compile(r"has (?:(?:professional|work) )?experience (?:in|with|using) (?P<topic>.+)", re.I)
+ROLE = re.compile(r"(?P<verb>worked|works|has worked|served) as (?:an? )?(?P<title>.+?) (?:at|in|for) (?P<company>.+)", re.I)
+FIELD = re.compile(r"^(?:[•*-]\s*)?(?P<label>[\w &()/+\-]{1,55}):\s*(?P<content>.+)$")
+WORK_ACTION = re.compile(r"\b(?:worked|built|developed|implemented|used|automated|configured|deployed|designed|led|maintained|managed|delivered|integrated)\b", re.I)
+QUALIFIED = re.compile(r"\b(?:no|not|never|without|only|considered|planned|would|learning|exposure to)\b", re.I)
+PRONOUN = re.compile(r"(?:he|she|they) (?=\S)", re.I)
+SAME_SENTENCE = re.compile(r"\s*,?\s*(?:and|but|;)\s*", re.I)
 UNIVERSITY = re.compile(r"(?P<family>.+?\buniversity)\b(?: (?P<suffix>[^,;:!?]+))?", re.I)
 CAMPUS = re.compile(r"(?:[A-Z][\w'’\-]*)(?: (?:[A-Z][\w'’\-]*)){0,2}")
 MONTH = r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
 DATE = rf"(?:{MONTH}\.?\s+)?(?:19|20)[0-9]{{2}}"
 DATE_SUFFIX = re.compile(rf"\s+{DATE}(?:\s*[-–—]\s*(?:{DATE}|present))?$", re.I)
+
+
+@dataclass(frozen=True)
+class Section:
+    heading: Span
+    lines: list[Span]
 
 
 def _lines(text: str):
@@ -48,7 +62,121 @@ def _different_campuses(first: re.Match[str], second: re.Match[str]) -> bool:
     )
 
 
-def check_resume_education(reference: str, claims: list[Span]) -> dict[int, ClaimResult]:
+def _sections(lines: list[Span]) -> dict[str, Section]:
+    headings = [(index, match["title"].casefold()) for index, line in enumerate(lines)
+                if (match := RESUME_SECTION.fullmatch(line.text))]
+    sections = {}
+    for index, (start, title) in enumerate(headings):
+        end = headings[index + 1][0] if index + 1 < len(headings) else len(lines)
+        title = "skills" if title.endswith("skills") else "experience" if title.endswith("experience") or title == "employment" else title
+        sections.setdefault(title, Section(lines[start], lines[start + 1:end]))
+    return sections
+
+
+def _blocks(reference: str, lines: list[Span], boundary):
+    start = None
+    for line in lines:
+        if start is None or boundary(line.text):
+            if start is not None:
+                yield Span(reference[start:previous], start, previous)
+            start = line.start
+        previous = line.end
+    if start is not None:
+        yield Span(reference[start:previous], start, previous)
+
+
+def _evidenced(claim, verdict, reason, person, section, lines, label):
+    evidence = tuple(
+        Candidate(Passage(f"p{line.start}", line.text, line.start, line.end,
+                          section.heading.text, (person, section.heading)), rank, label)
+        for rank, line in enumerate(lines, 1)
+    )
+    return ClaimResult(claim, verdict, reason, evidence, evidence)
+
+
+def _education(claim, school, person, section):
+    university = UNIVERSITY.fullmatch(school)
+    if university is None:
+        return None
+    same_family = []
+    for line in section.lines:
+        name = DATE_SUFFIX.sub("", " ".join(line.text.split()))
+        entry = UNIVERSITY.fullmatch(name)
+        if entry and entry["family"].casefold() == university["family"].casefold():
+            if name.casefold() == school.casefold():
+                return _evidenced(claim, SUPPORTED, "The résumé lists this university in Education.",
+                                   person, section, [line], "education evidence")
+            same_family.append((entry, line))
+    if len(same_family) == 1 and _different_campuses(university, same_family[0][0]):
+        entry, line = same_family[0]
+        return _evidenced(claim, CONTRADICTED, f"The Education entry lists {entry[0]} for this university.",
+                           person, section, [line], "education evidence")
+    reason = "The Education entries do not identify the claimed university or campus unambiguously."
+    return ClaimResult(claim, INSUFFICIENT, reason if same_family else "No Education entry names the claimed university.")
+
+
+def _skill_items(text: str) -> set[str]:
+    return {value.casefold() for item in re.split(r"[,;/|]|\s+and\s+", text, flags=re.I)
+            if (value := item.strip().rstrip("."))}
+
+
+def _skills(reference, claim, match, person, section):
+    matches = {}
+    required = _skill_items(match["skills"])
+    strong = match["level"].casefold().startswith("is ")
+    for row in _blocks(reference, section.lines, lambda text: FIELD.match(text) or text.startswith("•")):
+        text = " ".join(row.text.split())
+        field = FIELD.fullmatch(text)
+        label = field["label"] if field else ""
+        if QUALIFIED.search(text) or (strong and not re.search(r"\b(?:advanced|expert|proficient)\b", label, re.I)):
+            continue
+        items = _skill_items(field["content"] if field else text.lstrip("•*- "))
+        for item in required.intersection(items):
+            matches.setdefault(item, row)
+    if required and required.issubset(matches):
+        rows = sorted(set(matches.values()), key=lambda row: row.start)
+        return _evidenced(claim, SUPPORTED, "The résumé lists the claimed skills.", person, section, rows, "skills evidence")
+    missing = "The résumé does not establish the claimed proficiency." if strong else "The Skills section does not list all the named skills."
+    return ClaimResult(claim, INSUFFICIENT, missing)
+
+
+def _work_record(reference, claim, match, person, section):
+    if match.re is PRACTICE:
+        topic = re.compile(r"(?<![\w+#.-])" + re.escape(match["topic"]) + r"(?![\w+#-])", re.I)
+        def starts_work_record(text):
+            return text.startswith(("•", "- ", "* ")) or DATE_SUFFIX.search(text)
+
+        for block in _blocks(reference, section.lines, starts_work_record):
+            for sentence in _located_passages(block.text, block.start):
+                text = " ".join(sentence.text.split())
+                if WORK_ACTION.search(text) and topic.search(text) and not QUALIFIED.search(text):
+                    return _evidenced(claim, SUPPORTED, "Work Experience documents the claimed activity.",
+                                       person, section, [sentence], "work evidence")
+        return ClaimResult(claim, INSUFFICIENT, "Work Experience does not establish the claimed activity.")
+
+    def company_key(name):
+        return re.sub(r"\blabs$", "lab", name.casefold())
+
+    entries = []
+    for index, organization in enumerate(section.lines[:-1]):
+        title = section.lines[index + 1]
+        name = DATE_SUFFIX.sub("", organization.text)
+        if name == organization.text or company_key(name) != company_key(match["company"]):
+            continue
+        entries.append((name, organization, title))
+    exact = [entry for entry in entries if entry[0].casefold() == match["company"].casefold()]
+    if exact or len({name.casefold() for name, _, _ in entries}) == 1:
+        for _, organization, title in exact or entries:
+            if match["verb"].casefold() == "works" and not organization.text.casefold().endswith("present"):
+                continue
+            if title.text.casefold().split(" (", 1)[0] == match["title"].casefold():
+                entry = Span(reference[organization.start:title.end], organization.start, title.end)
+                return _evidenced(claim, SUPPORTED, "The résumé lists the role under this employer.",
+                                   person, section, [entry], "work evidence")
+    return ClaimResult(claim, INSUFFICIENT, "Work Experience does not establish the claimed role at that employer.")
+
+
+def check_resume(reference: str, answer: str, claims: list[Span]) -> dict[int, ClaimResult]:
     lines = list(_lines(reference))
     if len(lines) < 3:
         return {}
@@ -57,47 +185,37 @@ def check_resume_education(reference: str, claims: list[Span]) -> dict[int, Clai
     if not 2 <= len(names) <= 6 or not all(PERSON.fullmatch(name) for name in names):
         return {}
 
-    heading = next((index for index, line in enumerate(lines) if EDUCATION.fullmatch(line.text)), None)
-    if heading is None or not any(RESUME_SECTION.fullmatch(line.text) for line in lines[1:]):
+    sections = _sections(lines[1:])
+    if len({"education", "skills", "experience"}.intersection(sections)) < 2 and not (
+        len(sections) >= 2 and "education" in sections
+    ):
         return {}
-    education = lines[heading]
-    entries = []
-    for line in lines[heading + 1:]:
-        if RESUME_SECTION.fullmatch(line.text):
-            break
-        school = DATE_SUFFIX.sub("", " ".join(line.text.split()))
-        if university := UNIVERSITY.fullmatch(school):
-            entries.append((school, university, line))
-    if not entries:
-        return {}
-
     results = {}
+    aliases = [" ".join(names[:count]) for count in range(len(names), 0, -1)] + ["the candidate"]
+    owner = re.compile(rf"(?:{'|'.join(map(re.escape, aliases))}) (?=\S)", re.I)
+    previous = None
+    inherit_owner = False
     for claim in claims:
-        affiliation = AFFILIATION.fullmatch(" ".join(claim.text.split()))
-        if affiliation is None or (university := UNIVERSITY.fullmatch(affiliation["school"])) is None:
-            continue
-        claimant = affiliation["person"].casefold().split()
-        if claimant != ["the", "candidate"] and (len(claimant) < 2 or claimant != names[:len(claimant)]):
-            results[claim.start] = ClaimResult(claim, INSUFFICIENT, "The résumé header does not identify the person in this claim.")
-            continue
-
-        school = affiliation["school"].casefold()
-        same_family = [entry for entry in entries if entry[1]["family"].casefold() == university["family"].casefold()]
-        match = next((entry for entry in same_family if entry[0].casefold() == school), None)
-        if match:
-            verdict, reason = SUPPORTED, "The résumé lists this university in Education."
-        elif len(same_family) == 1 and _different_campuses(university, same_family[0][1]):
-            match = same_family[0]
-            verdict, reason = CONTRADICTED, f"The Education entry lists {match[0]} for this university."
-        elif same_family:
-            verdict, reason = INSUFFICIENT, "The Education entries do not identify the claimed university or campus unambiguously."
-        else:
-            verdict, reason = INSUFFICIENT, "No Education entry names the claimed university."
-
-        evidence = ()
-        if match:
-            line = match[2]
-            passage = Passage(f"p{line.start}", line.text, line.start, line.end, "Education", (person, education))
-            evidence = (Candidate(passage, 1, "education evidence"),)
-        results[claim.start] = ClaimResult(claim, verdict, reason, evidence, evidence)
+        text = " ".join(claim.text.lstrip(". ").rstrip(".!? ").split())
+        subject = owner.match(text)
+        named = subject is not None
+        if not named and inherit_owner and SAME_SENTENCE.fullmatch(answer[previous.end:claim.start]):
+            subject = PRONOUN.match(text)
+        inherit_owner, previous = False, claim
+        result = None
+        if (affiliation := AFFILIATION.fullmatch(text)) and "education" in sections:
+            if named:
+                result = _education(claim, affiliation["school"], person, sections["education"])
+            elif UNIVERSITY.fullmatch(affiliation["school"]):
+                result = ClaimResult(claim, INSUFFICIENT, "The résumé header does not identify the person in this claim.")
+        elif subject:
+            body = text[subject.end():]
+            if (match := SKILL.fullmatch(body)) and "skills" in sections:
+                result = _skills(reference, claim, match, person, sections["skills"])
+                inherit_owner = named and result.verdict == SUPPORTED
+            elif (match := PRACTICE.fullmatch(body) or ROLE.fullmatch(body)) and "experience" in sections:
+                result = _work_record(reference, claim, match, person, sections["experience"])
+                inherit_owner = named and match.re is PRACTICE and match["topic"].islower()
+        if result:
+            results[claim.start] = result
     return results

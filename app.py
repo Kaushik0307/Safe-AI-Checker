@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from starlette.concurrency import run_in_threadpool
 
 from model_runtime import CpuModels, ModelSetupError
-from resume_grounding import check_resume_education
+from resume_grounding import check_resume
 from safeguards import SecurityHeaders, error, read_body, source_instruction_spans
 from semantic_grounding import MAX_CLAIMS, VERDICTS, ClaimResult, SemanticEngine, TextLimitError, check_baseline, split_claims
 from tabular_grounding import check_issue_register
@@ -112,7 +112,7 @@ class Checker:
             extracted_results = check_issue_register(payload.reference, payload.answer)
             extracted_mode = "table"
             if not extracted_results:
-                extracted_results = check_resume_education(payload.reference, spans)
+                extracted_results = check_resume(payload.reference, payload.answer, spans)
                 extracted_mode = "resume"
             if extracted_results and len(extracted_results) == len(spans):
                 return self._output(extracted_mode, list(extracted_results.values()))

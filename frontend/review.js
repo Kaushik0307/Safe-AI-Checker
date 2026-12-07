@@ -117,7 +117,7 @@ function evidenceBlock(span, label) {
 
 function render(result) {
   cards.replaceChildren();
-  const modes = { semantic: "Semantic review", baseline: "Exact match", table: "Register analysis", resume: "Résumé education" };
+  const modes = { semantic: "Semantic review", baseline: "Exact match", table: "Register analysis", resume: "Résumé analysis" };
   byId("engine").textContent = modes[result.mode];
   message("notice", result.notice || "");
   const count = result.claims.length;
@@ -145,7 +145,7 @@ function render(result) {
     }
     for (const { passage, assessment } of item.evidence) {
       for (const context of passage.context) evidence.append(evidenceBlock(context, "Policy context"));
-      const excerptLabels = { "register evidence": "Register excerpt", "education evidence": "Education excerpt" };
+      const excerptLabels = { "register evidence": "Register excerpt", "education evidence": "Education excerpt", "skills evidence": "Skills excerpt", "work evidence": "Work experience excerpt" };
       evidence.append(evidenceBlock(passage, excerptLabels[assessment] || "Source excerpt"));
     }
     cards.append(card);
