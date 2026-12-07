@@ -6,7 +6,7 @@ from zipfile import ZipFile
 
 from fastapi.testclient import TestClient
 
-from document_reader import MAX_UPLOAD_BYTES, ExtractedDocument, OCRRequired, _ocr_lines, extract_document
+from document_reader import MAX_UPLOAD_BYTES, OCR_MAX_SIDE, ExtractedDocument, OCRRequired, _ocr_lines, _read_image, extract_document
 from review_app import _extract_reference, app
 
 
@@ -32,6 +32,18 @@ class DocumentUploadTests(unittest.TestCase):
                              (box(13), "It stores scan history locally.", 0.99),
                              (box(44), "Service and repair", 0.99)])
         self.assertEqual(output, "The Orion scanner reads shipping labels.\nIt stores scan history locally.\n\nService and repair")
+
+    @unittest.skipUnless(find_spec("PIL") and find_spec("numpy"), "image parser dependencies required")
+    def test_ocr_receives_bounded_images_with_white_transparency(self):
+        from PIL import Image
+
+        with Image.new("RGBA", (OCR_MAX_SIDE * 3, 1)) as image, \
+                patch("document_reader._ocr_model") as model:
+            model.return_value.return_value = ([], None)
+            self.assertEqual(_read_image(image), "")
+        pixels, = model.return_value.call_args.args
+        self.assertEqual(pixels.shape, (1, OCR_MAX_SIDE, 3))
+        self.assertTrue((pixels == 255).all())
 
     @unittest.skipUnless(find_spec("openpyxl"), "spreadsheet parser dependencies required")
     def test_excel_import_keeps_worksheet_boundaries_and_source_offsets(self):

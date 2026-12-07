@@ -1,4 +1,5 @@
 """Run the review workspace alongside the existing checker API."""
+import ctypes
 import json
 import os
 import subprocess
@@ -25,7 +26,7 @@ WORKER_ENVIRONMENT = {"SYSTEMROOT", "WINDIR", "PATH", "PYTHONPATH", "PYTHONHOME"
 
 def _extract_with_ocr_worker(extension: str, data: bytes) -> ExtractedDocument:
     env = {key: value for key, value in os.environ.items() if key.upper() in WORKER_ENVIRONMENT}
-    env.update(OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", PYTHONIOENCODING="utf-8")
+    env.update(OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MALLOC_ARENA_MAX="2", PYTHONIOENCODING="utf-8")
     try:
         process = subprocess.run(
             [sys.executable, str(Path(__file__).with_name("document_reader.py")), "--ocr-worker", extension],
@@ -52,6 +53,11 @@ def _extract_reference(extension: str, data: bytes) -> ExtractedDocument:
     except OCRRequired:
         # The hosted instance cannot keep both native runtimes resident.
         checker.release_models()
+        if sys.platform == "linux":
+            # glibc can keep released inference buffers mapped until explicitly trimmed.
+            trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
+            if trim is not None:
+                trim(0)
         return _extract_with_ocr_worker(extension, data)
 
 

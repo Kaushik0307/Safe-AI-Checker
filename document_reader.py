@@ -22,6 +22,7 @@ MAX_EXTRACTED_CHARS = 80_000
 MAX_OCR_PAGES = 12
 MAX_PAGES = 60
 MAX_ARCHIVE_BYTES = 48 * 1024 * 1024
+OCR_MAX_SIDE = 1280
 
 
 class DocumentError(ValueError):
@@ -96,12 +97,14 @@ def _html(data):
 
 @lru_cache(maxsize=1)
 def _ocr_model():
+    import cv2
     from rapidocr_onnxruntime import RapidOCR
 
     # A short, wide image would otherwise be enlarged to the detector's minimum side.
+    cv2.setNumThreads(1)
     return RapidOCR(
-        intra_op_num_threads=2, inter_op_num_threads=1,
-        det_limit_type="max", det_limit_side_len=1280, det_model_path=None,
+        intra_op_num_threads=1, inter_op_num_threads=1,
+        det_limit_type="max", det_limit_side_len=OCR_MAX_SIDE, det_model_path=None,
         rec_batch_num=2, rec_model_path=None,
     )
 
@@ -136,11 +139,18 @@ def _read_image(image):
 
     if image.width * image.height > 32_000_000:
         raise DocumentError("An image exceeds 32 megapixels. Resize it and upload it again.")
-    oriented = ImageOps.exif_transpose(image).convert("RGBA")
-    background = Image.new("RGBA", oriented.size, "white")
-    background.alpha_composite(oriented)
-    background.thumbnail((2200, 2200))
-    rgb = np.asarray(background.convert("RGB"))
+    longest_side = max(image.size)
+    if longest_side > OCR_MAX_SIDE:
+        size = tuple(max(1, round(side * OCR_MAX_SIDE / longest_side)) for side in image.size)
+        image = image.resize(size, Image.Resampling.LANCZOS, reducing_gap=2.0)
+    oriented = ImageOps.exif_transpose(image)
+    if "A" in oriented.getbands() or "transparency" in oriented.info:
+        oriented = oriented.convert("RGBA")
+        background = Image.new("RGB", oriented.size, "white")
+        background.paste(oriented, mask=oriented.getchannel("A"))
+    else:
+        background = oriented.convert("RGB")
+    rgb = np.asarray(background)
     results, _ = _ocr_model()(rgb[:, :, ::-1].copy())
     return _ocr_lines(results or [])
 
@@ -176,8 +186,8 @@ def _pdf_pages(data, allow_ocr):
                     scanned += 1
                     if scanned > MAX_OCR_PAGES:
                         raise DocumentError(f"Upload at most {MAX_OCR_PAGES} scanned PDF pages at a time.")
-                    scale = min(2.2, 2200 / max(page.get_size()))
-                    with closing(page.render(scale=scale)) as bitmap:
+                    scale = min(2.2, OCR_MAX_SIDE / max(page.get_size()))
+                    with closing(page.render(scale=scale, grayscale=True)) as bitmap:
                         text = _read_image(bitmap.to_pil())
                 yield f"Page {index + 1}", text
 
