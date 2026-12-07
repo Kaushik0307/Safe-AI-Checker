@@ -15,7 +15,7 @@ Groundcheck assesses whether the supplied document supports the supplied answer.
 
 Choose **Upload document** to extract a reference from a PDF, DOCX, PPTX, XLSX, TXT, Markdown, CSV, TSV, HTML, PNG, JPEG, WebP, BMP, or TIFF file. The local parser fills the editable reference field. PDF pages without readable text and standalone images use OCR. OCR can misread small or blurry text, so review the extracted text before checking the answer. Evidence can show the original PDF page, slide, or worksheet while the extracted text is intact.
 
-Uploads are limited to 12 MiB and 80,000 extracted characters. PDF and PowerPoint imports accept up to 60 pages or slides. OCR accepts up to 12 pages per document. The checker accepts up to 12,000 reference characters per run, so longer documents can be imported and narrowed to the relevant section. Uploaded files are processed in memory.
+Uploads are limited to 12 MiB and 80,000 extracted characters. PDF and PowerPoint imports accept up to 60 pages or slides. OCR accepts up to 12 pages per document. For a public review, select an excerpt of up to 12,000 reference characters. Use extended review for longer text. Uploaded files are processed in memory.
 
 Excel issue registers with identifier, description, response timestamp, and closure timestamp columns can also answer supported aggregate questions. The checker counts distinct records and measures response-to-closure elapsed time from comparable timestamps. It shows the header and representative evidence rows. A blank closure date does not by itself establish that an issue is still open.
 
@@ -105,7 +105,7 @@ Open `http://127.0.0.1:8000/docs` to exercise the API. `GET /api/example` suppli
 
 Each check returns the mode used, an answer-level `grounding` status, verdict counts, and ordered claims with explanations, evidence, and ranked candidates. The semantic verdicts are **Supported**, **Contradicted**, and **Insufficient evidence**. The checker keeps separate labeled fields and can attach an antecedent from the same paragraph when a sentence refers back to its subject. For supported forms of compound statements, it checks each part independently and can cite different excerpts. Supporting one part alone leaves the claim unresolved. Conflicting credible passages appear together in the evidence. Each excerpt includes a half-open offset range into the original reference in Unicode code points. When using JavaScript, translate those ranges before selecting text in a textarea, which uses UTF-16 code units.
 
-The API accepts up to 12,000 reference characters and 4,000 answer characters, with at most 150 passages, 24 claims, and up to four compound checks per request. It handles one check at a time per server process and returns a structured `503` if the checker is busy. Submitted text is used for the current check in memory.
+Public API reviews accept up to 12,000 reference characters and 150 passages. Extended reviews accept 80,000 reference characters and 1,500 passages. Both accept up to 4,000 answer characters, 24 claims, and four compound checks per request. The API handles one check at a time per server process and returns a structured `503` if the checker is busy. Submitted text is used for the current check in memory.
 
 ## Semantic evaluation
 
