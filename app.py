@@ -178,7 +178,10 @@ class Checker:
         elif claims and counts["Supported"] == len(claims):
             grounding = "supported"
         elif counts["Supported"] or any(
-            claim.evidence and all(entry.assessment == "entailment" for entry in claim.evidence)
+            claim.evidence and all(
+                entry.assessment in {"entailment", "education evidence", "skills evidence", "work evidence"}
+                for entry in claim.evidence
+            )
             for claim in claims
         ):
             grounding = "partial"

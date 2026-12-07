@@ -19,7 +19,7 @@ Uploads are limited to 12 MiB and 80,000 extracted characters. PDF and PowerPoin
 
 Excel issue registers with identifier, description, response timestamp, and closure timestamp columns can also answer supported aggregate questions. The checker counts distinct records and measures response-to-closure elapsed time from comparable timestamps. It shows the header and representative evidence rows. A blank closure date does not by itself establish that an issue is still open.
 
-When a résumé has a recognizable candidate header and labeled sections, Groundcheck can check listed skills, documented work activities, and employer/title pairs against their source entries. It can also check a listed university and flag a conflicting campus for the same university. A listed skill can support familiarity. Claims of proficiency, unlisted roles, and ambiguous affiliations can require additional evidence.
+When a résumé has a recognizable candidate header and labeled sections, Groundcheck can check degrees and their recorded grades, listed skills, documented work activities, and employer/title pairs. A summary addressed to the candidate can cite evidence from several sections of one résumé. Groundcheck can also check a listed university and flag a conflicting campus for the same university. A listed skill can support familiarity. Claims of proficiency, unlisted roles, and ambiguous affiliations can require additional evidence.
 
 ### Safety and privacy
 

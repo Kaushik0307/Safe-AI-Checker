@@ -352,6 +352,52 @@ class APITests(unittest.TestCase):
         self.assertEqual(claims[0]["evidence"][0]["assessment"], "skills evidence")
         self.assertIn("River Labs", claims[4]["evidence"][0]["passage"]["text"])
 
+    def test_second_person_resume_summary_requires_evidence_for_each_part(self):
+        reference = (
+            "JORDAN LEE\nEducation\nNorthbridge University 2020 - 2024\n"
+            "B.Tech in Computer Science and Engineering (Data Systems), CGPA: 8.4\n"
+            "Technical Skills\nLanguages: Go,\nJavaScript/TypeScript, SQL\n"
+            "Work Experience\nWillow Labs 2023 - 2024\nAI Intern (Automation)\n"
+            "River Systems 2024 - Present\nProduct Associate"
+        )
+        answer = (
+            "You are a CSE graduate with 8.4 and have skills like - Go ,JavaScript - "
+            "you worked as AI intern in Willow Lab and working as a product associate in River Systems."
+        )
+        cases = (
+            (reference, answer, ("Supported", "Supported")),
+            (reference, answer.replace("8.4", "8.9 CGPA"), ("Contradicted", "Supported")),
+            (reference, answer.replace("8.4", "8.9"), ("Contradicted", "Supported")),
+            (reference, answer.replace("Go ,JavaScript", "Go ,Ruby"), ("Insufficient evidence", "Supported")),
+            (reference, answer.replace("in River Systems", "in Willow Labs"), ("Supported", "Insufficient evidence")),
+            (reference.replace("2020 - 2024", "2020 - Present"), answer, ("Insufficient evidence", "Supported")),
+        )
+        with TestClient(create_app(Checker(unavailable_models))) as client:
+            for source, summary, expected in cases:
+                with self.subTest(summary=summary, expected=expected):
+                    response = client.post("/api/check", json={"reference": source, "answer": summary})
+                    self.assertEqual(response.status_code, 200, response.text)
+                    review = response.json()
+                    self.assertEqual(review["mode"], "resume")
+                    self.assertEqual(tuple(claim["verdict"] for claim in review["claims"]), expected)
+                    for item in review["claims"]:
+                        claim = item["claim"]
+                        self.assertEqual(summary[claim["start"]:claim["end"]], claim["text"])
+                        for evidence in item["evidence"]:
+                            span = evidence["passage"]
+                            self.assertEqual(source[span["start"]:span["end"]], span["text"])
+                    if all(verdict == "Supported" for verdict in expected):
+                        first, second = review["claims"]
+                        self.assertEqual([e["assessment"] for e in first["evidence"]], [
+                            "education evidence", "education evidence", "skills evidence",
+                        ])
+                        self.assertIn("Willow Labs", second["evidence"][0]["passage"]["text"])
+                        self.assertIn("River Systems", second["evidence"][1]["passage"]["text"])
+            multiple = reference + "\n\n" + reference.replace("JORDAN LEE", "TAYLOR KIM")
+            response = client.post("/api/check", json={"reference": multiple, "answer": answer})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["answer_verdict"], "Insufficient evidence")
+
     def test_resume_campus_claims_use_the_education_entry(self):
         education = "Northbridge University NL September 2021 – July 2025"
         reference = f"MAYA SEN RAO\nEducation\n{education}\nExperience\nProduct Associate"
