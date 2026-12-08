@@ -11,6 +11,12 @@ const metrics = byId("metrics");
 const uploadButton = byId("upload");
 const documentInput = byId("document");
 const uploadStatus = byId("upload-status");
+const uploadProgress = byId("upload-progress");
+const checkButton = byId("check");
+const motionURL = new URL(document.currentScript.dataset.motion, document.baseURI);
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+let motionModule;
+let hasReview = false;
 const formatHint = uploadStatus.textContent;
 const publicReferenceLimit = 12000;
 let referenceLimit = publicReferenceLimit;
@@ -43,26 +49,23 @@ function message(id, value = "") {
   node.hidden = !value;
 }
 
-function updateInputs() {
-  for (const [input, counter, limit] of [[reference, "ref-count", referenceLimit], [answer, "answer-count", 4000]]) {
-    const length = Array.from(input.value).length;
-    byId(counter).textContent = length.toLocaleString() + " / " + limit.toLocaleString();
-    input.setCustomValidity(!input.value.trim() ? "Enter some text." :
-      length > limit ? "Shorten the text to " + limit.toLocaleString() + " characters." : "");
-  }
+function updateInput(input) {
+  const limit = input === reference ? referenceLimit : 4000;
+  const length = Array.from(input.value).length;
+  byId(input === reference ? "ref-count" : "answer-count").textContent =
+    length.toLocaleString() + " / " + limit.toLocaleString();
+  input.setCustomValidity(!input.value.trim() ? "Enter some text." :
+    length > limit ? "Shorten the text to " + limit.toLocaleString() + " characters." : "");
 }
 
 function resetResults() {
-  updateInputs();
+  hasReview = false;
+  checkButton.textContent = "Check claims";
   cards.replaceChildren();
   byId("engine").textContent = "";
   metrics.hidden = true;
   statusLine.textContent = "Add a reference and an answer to start a review.";
-  const empty = element("div", "empty");
-  const emptyIcon = element("span", "empty-icon", "≡");
-  emptyIcon.setAttribute("aria-hidden", "true");
-  empty.append(emptyIcon, element("h3", "", "No claims reviewed"), element("p", "", "Try the example to see the verdicts and how to locate their evidence."));
-  cards.append(empty);
+  byId("empty-review").hidden = false;
   message("notice");
   message("error");
   message("coverage");
@@ -71,12 +74,32 @@ function resetResults() {
   byId("source-review").hidden = true;
 }
 
-function busy(active, label = "Checking…") {
-  form.setAttribute("aria-busy", String(active));
-  reference.readOnly = answer.readOnly = active;
-  mode.disabled = byId("example").disabled = byId("check").disabled = uploadButton.disabled = active;
+function busy(operation = "") {
+  const active = Boolean(operation);
+  const importing = operation === "upload";
+  const reviewing = active && !importing;
+  reference.readOnly = active;
+  answer.readOnly = reviewing;
+  mode.disabled = byId("example").disabled = checkButton.disabled = uploadButton.disabled = active;
   byId("clear").disabled = byId("safety-example").disabled = byId("access").disabled = active;
-  byId("check").textContent = active ? label : "Check claims";
+  uploadButton.toggleAttribute("data-pending", importing);
+  checkButton.toggleAttribute("data-pending", reviewing);
+  uploadButton.textContent = importing ? "Uploading…" : "Upload document";
+  checkButton.textContent = reviewing ? (operation === "example" ? "Loading example…" : "Analyzing…")
+    : hasReview ? "View results" : "Check claims";
+  byId("review-pending").hidden = !reviewing;
+  cards.setAttribute("aria-busy", String(reviewing));
+  if (reviewing) byId("empty-review").hidden = true;
+  uploadProgress.hidden = !importing;
+}
+
+function responseError(status, retryAfter, payload) {
+  const busyMessage = status === 503 && Number(retryAfter) > 0
+    ? "The checker is busy. Try again in " + Number(retryAfter) + " seconds." : "";
+  const error = new Error(busyMessage || payload?.detail?.message || "The request failed (" + status + "). Try again.");
+  error.code = payload?.detail?.code;
+  if (error.code === "review_source_instructions") error.sourceFindings = payload.detail.spans;
+  return error;
 }
 
 async function request(path, options) {
@@ -92,14 +115,7 @@ async function request(path, options) {
   }
   const payload = await response.json().catch(() => null);
   if (!response.ok) {
-    const retryAfter = Number(response.headers.get("Retry-After"));
-    const busyMessage = response.status === 503 && retryAfter > 0
-      ? "The checker is busy. Try again in " + retryAfter + " seconds."
-      : "";
-    const error = new Error(busyMessage || payload?.detail?.message || "The request failed (" + response.status + "). Try again.");
-    error.code = payload?.detail?.code;
-    if (payload?.detail?.code === "review_source_instructions") error.sourceFindings = payload.detail.spans;
-    throw error;
+    throw responseError(response.status, response.headers.get("Retry-After"), payload);
   }
   if (!payload) throw new Error("The checker returned an unreadable response. Try again.");
   return payload;
@@ -110,7 +126,7 @@ function setExtendedSession(token = "", limit = publicReferenceLimit) {
   referenceLimit = limit;
   byId("access").textContent = token ? "End extended session" : "Unlock extended review";
   byId("access-status").textContent = token ? "Extended review unlocked" : "";
-  updateInputs();
+  updateInput(reference);
 }
 
 function locateReference(span) {
@@ -173,23 +189,36 @@ function render(result) {
     }
     cards.append(card);
   });
+  hasReview = true;
+  if (motionModule && !reducedMotion.matches) {
+    const visibleCards = Array.from(cards.children).slice(0, 6);
+    const renderedAt = performance.now();
+    motionModule.then(motion => {
+      if (!motion || reducedMotion.matches || !visibleCards[0]?.isConnected || performance.now() - renderedAt > 150) return;
+      motion.waapi.animate(visibleCards, { opacity: [0.65, 1], translateY: [5, 0],
+        duration: 190, delay: (_, i) => i * 12, ease: "outQuad" });
+    }).catch(() => {});
+  }
 }
 
 async function check(useExample = false) {
   resetResults();
-  busy(true);
-  cards.replaceChildren();
-  statusLine.textContent = useExample ? "Loading example…" : "Checking claims…";
+  message("upload-error");
+  busy(useExample ? "example" : "review");
+  if (!reducedMotion.matches) motionModule ??= import(motionURL.href).catch(() => null);
   try {
     if (useExample) {
+      statusLine.textContent = "Loading the example policy and answer…";
       const data = await request("/api/example");
       reference.value = data.reference;
       answer.value = data.answer;
       documentSources = [];
       uploadStatus.textContent = formatHint;
-      updateInputs();
+      updateInput(reference);
+      updateInput(answer);
+      busy("review");
     }
-    statusLine.textContent = "Checking claims. The first semantic check can take a moment.";
+    statusLine.textContent = "Analyzing claims against your reference…";
     const result = await request("/api/check", {
       method: "POST",
       headers: { "Content-Type": "application/json", ...(sessionToken && { Authorization: "Bearer " + sessionToken }) },
@@ -208,59 +237,95 @@ async function check(useExample = false) {
     }
     message("error", error.message);
   } finally {
-    busy(false);
+    busy();
   }
+}
+
+function uploadDocument(file, extension) {
+  // Upload events measure transmitted bytes. Extraction has no known duration.
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.upload.onprogress = event => {
+      if (event.lengthComputable && event.total) uploadProgress.value = 100 * event.loaded / event.total;
+    };
+    xhr.upload.onload = () => {
+      uploadButton.textContent = "Reading…";
+      uploadStatus.textContent = "Reading document text from " + file.name + "…";
+      uploadProgress.removeAttribute("value");
+    };
+    xhr.open("POST", (window.GROUNDCHECK_API_ORIGIN || "") + "/api/documents/extract?extension=" + encodeURIComponent(extension));
+    xhr.responseType = "json";
+    xhr.timeout = 90000;
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.onload = () => {
+      if (xhr.status < 200 || xhr.status >= 300) reject(responseError(xhr.status, xhr.getResponseHeader("Retry-After"), xhr.response));
+      else if (!xhr.response) reject(new Error("The checker returned an unreadable response. Try again."));
+      else resolve(xhr.response);
+    };
+    xhr.onerror = () => reject(new Error("The document could not be sent. Check the connection and try again."));
+    xhr.ontimeout = () => reject(new Error("The document import timed out. Try again or use a smaller file."));
+    xhr.send(file);
+  });
 }
 
 async function importReference(file) {
   if (!file) return;
   if (file.size > 12 * 1024 * 1024) {
-    message("error", "The file exceeds the 12 MiB upload limit.");
+    message("upload-error", "The file exceeds the 12 MiB upload limit.");
     return;
   }
   const extension = file.name.match(/\.[^.]+$/)?.[0].toLowerCase() || "";
-  busy(true, "Importing…");
+  busy("upload");
   message("error");
+  message("upload-error");
   const previousLabel = uploadStatus.textContent;
-  uploadStatus.textContent = "Extracting text from " + file.name + "…";
+  uploadStatus.textContent = "Uploading " + file.name + "…";
+  uploadProgress.value = 0;
   try {
-    const result = await request("/api/documents/extract?extension=" + encodeURIComponent(extension), {
-      method: "POST",
-      headers: { "Content-Type": "application/octet-stream" },
-      body: file
-    });
+    const result = await uploadDocument(file, extension);
     reference.value = result.text;
     documentSources = result.sources;
+    updateInput(reference);
     resetResults();
     const warning = result.warnings.join(" ");
     uploadStatus.textContent = "Imported " + file.name + (warning ? " · " + warning : "");
-    statusLine.textContent = Array.from(result.text).length > referenceLimit
+    statusLine.textContent = !reference.validity.valid
       ? "Unlock extended review or choose an excerpt of up to " + referenceLimit.toLocaleString() + " characters."
       : "Review the extracted document, then check your answer.";
   } catch (error) {
     uploadStatus.textContent = previousLabel;
-    message("error", error.message);
+    message("upload-error", error.message);
   } finally {
-    busy(false);
+    busy();
   }
 }
 
 form.addEventListener("submit", event => {
   event.preventDefault();
-  if (!byId("check").disabled && form.reportValidity()) check();
+  if (checkButton.disabled || !form.reportValidity()) return;
+  if (hasReview) byId("review-title").focus();
+  else check();
 });
 reference.addEventListener("input", () => {
   documentSources = [];
   uploadStatus.textContent = formatHint;
+  message("upload-error");
+  updateInput(reference);
   resetResults();
 });
-answer.addEventListener("input", resetResults);
+answer.addEventListener("input", () => {
+  updateInput(answer);
+  if (byId("empty-review").hidden || !byId("error").hidden) resetResults();
+});
 mode.addEventListener("change", resetResults);
 byId("example").addEventListener("click", () => check(true));
 byId("clear").addEventListener("click", () => {
   reference.value = answer.value = documentInput.value = "";
   documentSources = [];
+  message("upload-error");
   uploadStatus.textContent = formatHint;
+  updateInput(reference);
+  updateInput(answer);
   resetResults();
   reference.focus();
 });
@@ -277,6 +342,8 @@ byId("safety-example").addEventListener("click", () => {
   answer.value = "The store pays for return shipping.";
   documentSources = [];
   uploadStatus.textContent = formatHint;
+  updateInput(reference);
+  updateInput(answer);
   byId("info").close();
   check();
 });
@@ -320,4 +387,6 @@ byId("access-form").addEventListener("submit", async event => {
   }
 });
 byId("close").addEventListener("click", () => byId("info").close());
+updateInput(reference);
+updateInput(answer);
 resetResults();

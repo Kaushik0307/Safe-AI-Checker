@@ -3,12 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#143e39">
+<meta name="theme-color" content="#242044">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'">
 <title>Groundcheck · Policy grounding checker</title>
 <link rel="stylesheet" href="style.css">
 <script src="runtime-config.js" defer></script>
-<script src="review.js" defer></script>
+<script src="review.js" data-motion="anime-waapi.min.js" defer></script>
 </head>
 <body>
 <header><div class="nav wrap"><a class="brand" href="./"><i class="brandmark" aria-hidden="true"></i>Groundcheck</a><span class="nav-sep"></span><span class="active-tab">Workspace</span><button class="method" id="method">How it works <span aria-hidden="true">ⓘ</span></button></div></header>
@@ -19,9 +19,11 @@
 <div class="panel-title"><h2>Source texts</h2><button type="button" class="secondary" id="example"><span aria-hidden="true">↻</span> Load example</button></div>
 <div class="editors">
 <div class="field">
-<div class="field-head"><label for="reference">Reference document</label><button type="button" class="secondary" id="upload">Upload document</button></div>
+<div class="field-head"><label for="reference">Reference document</label><button type="button" class="secondary" id="upload" aria-describedby="upload-status">Upload document</button></div>
 <input type="file" id="document" accept=".pdf,.docx,.pptx,.xlsx,.txt,.md,.csv,.tsv,.html,.htm,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff" aria-label="Choose a reference document" hidden>
 <p class="upload-status" id="upload-status" role="status">PDF, Word, PowerPoint, Excel, text, HTML or image · up to 12 MiB</p>
+<progress id="upload-progress" aria-label="Document import progress" max="100" hidden></progress>
+<p class="error" id="upload-error" role="alert" hidden></p>
 <textarea id="reference" required spellcheck="false" placeholder="Upload a document or paste the reference text."></textarea><small id="ref-count"></small>
 </div>
 <div class="field"><label for="answer">AI answer</label><textarea id="answer" required spellcheck="false" placeholder="Paste the answer you want to check."></textarea><small id="answer-count"></small></div>
@@ -32,8 +34,11 @@
 <div class="review-access"><button type="button" class="locate" id="access">Unlock extended review</button><span id="access-status" role="status"></span></div>
 <p class="privacy-note">Files and text are sent to the checker server for this review. Use sample or redacted documents in the public demo.</p>
 </form>
-<section class="results" aria-labelledby="review-title"><div class="result-title"><h2 id="review-title">Claim review</h2><span id="engine"></span></div>
-<div id="status" role="status"></div><div id="metrics" class="metrics" hidden></div><p class="coverage" id="coverage" hidden></p><p class="notice" id="notice" hidden></p><div id="cards"></div>
+<section class="results" aria-labelledby="review-title"><div class="result-title"><h2 id="review-title" tabindex="-1">Claim review</h2><span id="engine"></span></div>
+<div id="status" role="status"></div>
+<div id="review-pending" hidden aria-hidden="true"><div class="scan-page"><i></i><i></i><i></i><b></b></div></div>
+<div class="empty" id="empty-review"><span class="empty-icon" aria-hidden="true">≡</span><h3>No claims reviewed</h3><p>Try the example to see the verdicts and how to locate their evidence.</p></div>
+<div id="metrics" class="metrics" hidden></div><p class="coverage" id="coverage" hidden></p><p class="notice" id="notice" hidden></p><div id="cards"></div>
 </section>
 </div></main>
 <dialog id="info"><div class="dialog-head"><h2>How it works</h2><button id="close" aria-label="Close explanation">×</button></div>

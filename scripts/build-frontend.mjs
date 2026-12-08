@@ -16,7 +16,11 @@ if (!/^[a-z0-9.:[\]-]+$/i.test(origin.host)) {
 }
 await mkdir("dist/assets", { recursive: true });
 let index = await readFile("frontend/index.html", "utf8");
-for (const [original, basename, extension] of [["style.css", "style", "css"], ["review.js", "review", "js"]]) {
+for (const [original, basename, extension] of [
+  ["style.css", "style", "css"],
+  ["review.js", "review", "js"],
+  ["anime-waapi.min.js", "anime-waapi", "js"],
+]) {
   const content = await readFile(`frontend/${original}`);
   const hash = createHash("sha256").update(content).digest("hex").slice(0, 16);
   const asset = `assets/${basename}.${hash}.${extension}`;

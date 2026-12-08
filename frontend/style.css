@@ -78,3 +78,35 @@ textarea:focus { border-color: #6250c4; }
   .metric { padding: 9px 6px; column-gap: 4px; }
   .metric-label { font-size: .75rem; }
 }
+
+.empty[hidden], #review-pending[hidden], #upload-progress[hidden] { display: none; }
+#upload, #check { display: inline-flex; align-items: center; justify-content: center; gap: .55em; }
+button[data-pending]:disabled { opacity: 1; }
+button[data-pending]::before {
+  content: ""; width: .85em; height: .85em; flex: none; border-radius: 50%;
+  border: 2px solid currentColor; border-right-color: transparent;
+  animation: spin .8s linear infinite;
+}
+#upload-progress { display: block; width: 100%; height: 5px; margin: 0 0 9px; accent-color: #6553c7; }
+#upload-status:has(+ progress:not([hidden])) { color: #47359d; font-weight: 600; }
+#review-pending {
+  min-height: 185px; display: grid; place-items: center; border: 1px solid #d8d4ed; border-radius: 12px;
+  background: radial-gradient(ellipse at center, #eeeafd, #fcfbff 68%);
+}
+.scan-page {
+  position: relative; width: 64px; height: 78px; padding: 17px 11px;
+  background: white; border: 1px solid #c5bce7; border-radius: 6px; box-shadow: -5px 5px 0 -1px #e1dcf5;
+}
+.scan-page i { display: block; height: 3px; margin: 5px 0; background: #d6d0ec; border-radius: 3px; }
+.scan-page i:last-of-type { width: 65%; }
+.scan-page b {
+  position: absolute; top: 10px; inset-inline: -6px; height: 2px; border-radius: 4px;
+  background: #7057d1; box-shadow: 0 0 6px #8463e755; animation: scan 2s ease-in-out infinite alternate;
+}
+#review-title { scroll-margin-block: 20px; }
+@keyframes spin { to { transform: rotate(1turn); } }
+@keyframes scan { to { transform: translateY(53px); } }
+@media (prefers-reduced-motion: reduce) {
+  button[data-pending]::before, .scan-page b { animation: none; }
+  .scan-page b { top: 50%; }
+}
